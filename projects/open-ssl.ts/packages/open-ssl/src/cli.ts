@@ -27,7 +27,14 @@ import {
     type AcmeIssueOutcome,
     type AcmePlan,
     type AcmeTargetOptions,
+    type ApiKeySummary,
     type CapabilityItem,
+    type CertificateList,
+    type CsrDetail,
+    type CsrExtendedKeyUsage,
+    type CsrKeyAlgorithm,
+    type CsrKeyUsage,
+    type CsrRecord,
 } from './index.js';
 import { loadRuntimeContract, type ActorChannel } from './runtime.js';
 
@@ -58,6 +65,12 @@ function stringArrayOption(options: ParsedOptions, key: string): string[] {
     if (Array.isArray(value)) return value.map((item) => String(item));
     if (typeof value === 'string') return [value];
     throw new AppError({ code: 'invalid_argument', message: `\`--${key}\` accepts values only` });
+}
+
+/** Repeated option that distinguishes "not supplied" from an explicit empty list. */
+function optionalStringArrayOption(options: ParsedOptions, key: string): string[] | undefined {
+    const values = stringArrayOption(options, key);
+    return values.length ? values : undefined;
 }
 
 function integerOption(options: ParsedOptions, key: string): number | undefined {
@@ -206,11 +219,13 @@ cli.command('audit', 'cli.cmd.audit')
 
 cli.command('gui', 'cli.cmd.gui')
     .option('--content-dir <path>', 'cli.opt.content-dir')
+    .option('--project <path>', 'cli.opt.project')
     .actionCtx(async (options, _args, ctx) => {
         try {
             bootstrap(options);
-            const backend = await ssl.runGui({ contentDir: stringOption(options, 'content-dir') });
-            emit(ctx, { backend }, `closed (${backend})`);
+            const projectRoot = stringOption(options, 'project');
+            const backend = await ssl.runGui({ contentDir: stringOption(options, 'content-dir'), projectRoot });
+            emit(ctx, { backend, projectRoot }, `closed (${backend})`);
             return EXIT.OK;
         }
         catch (error) {
@@ -368,13 +383,249 @@ cli.command('acme-issue', 'cli.cmd.acme-issue')
         }
     });
 
+function formatCsrList(items: CsrRecord[]): string {
+    if (!items.length) return 'no certificate signing requests';
+    const lines = [['id', 'commonName', 'key', 'sans', 'created'].join('\t')];
+    for (const item of items) {
+        const sans = [...item.dnsNames, ...item.ipAddresses, ...item.emails, ...item.uris];
+        lines.push([
+            item.id,
+            item.commonName,
+            item.keyAlgorithm,
+            sans.join(','),
+            new Date(item.createdUnix * 1000).toISOString(),
+        ].join('\t'));
+    }
+    return lines.join('\n');
+}
+
+function formatCsr(detail: CsrDetail): string {
+    return [
+        `id: ${detail.id}`,
+        `subject: ${detail.subject}`,
+        `key: ${detail.keyAlgorithm}`,
+        `keyUsage: ${detail.keyUsages.join(', ') || '(none)'}`,
+        `extendedKeyUsage: ${detail.extendedKeyUsages.join(', ') || '(none)'}`,
+        `dns: ${detail.dnsNames.join(', ') || '(none)'}`,
+        `ip: ${detail.ipAddresses.join(', ') || '(none)'}`,
+        `email: ${detail.emails.join(', ') || '(none)'}`,
+        `uri: ${detail.uris.join(', ') || '(none)'}`,
+        `sha256: ${detail.requestSha256}`,
+        `storage: ${detail.storage}`,
+        `private key stored: ${detail.keyStored ? 'yes' : 'no'}`,
+        '',
+        detail.requestPem,
+    ].join('\n');
+}
+
+function formatApiKeys(items: ApiKeySummary[]): string {
+    if (!items.length) return 'no DNS provider API keys';
+    const lines = [['provider', 'configured', 'token', 'length'].join('\t')];
+    for (const item of items) {
+        lines.push([item.provider, String(item.configured), item.tokenPreview, String(item.tokenLength)].join('\t'));
+    }
+    return lines.join('\n');
+}
+
+function formatCertificates(list: CertificateList): string {
+    if (!list.items.length) return 'no delivered certificate generations';
+    const lines = [['id', 'current', 'subject', 'sans', 'notAfter'].join('\t')];
+    for (const item of list.items) {
+        lines.push([
+            item.id,
+            item.current ? 'yes' : 'no',
+            item.subject,
+            item.sans.join(','),
+            new Date(item.notAfterUnix * 1000).toISOString(),
+        ].join('\t'));
+    }
+    return lines.join('\n');
+}
+
+/** One positional argument, or a stable usage error. */
+function positional(args: string[], usage: string): string {
+    const value = args[0]?.trim();
+    if (!value) throw new AppError({ code: 'invalid_argument', message: `usage: ${usage}` });
+    return value;
+}
+
+/** Validate the CSR key curve flag. */
+function keyAlgorithmOption(options: ParsedOptions): CsrKeyAlgorithm | undefined {
+    const raw = stringOption(options, 'key-algorithm');
+    if (raw === undefined) return undefined;
+    if (raw === 'p256' || raw === 'p384') return raw;
+    throw new AppError({ code: 'invalid_argument', message: '`--key-algorithm` must be `p256` or `p384`' });
+}
+
+cli.command('csr-create', 'cli.cmd.csr-create')
+    .option('--san <dns>...', 'cli.opt.san')
+    .option('--ip <address>...', 'cli.opt.csr-ip')
+    .option('--san-email <address>...', 'cli.opt.csr-email')
+    .option('--uri <uri>...', 'cli.opt.csr-uri')
+    .option('--organization <name>', 'cli.opt.csr-organization')
+    .option('--organizational-unit <name>', 'cli.opt.csr-organizational-unit')
+    .option('--country <code>', 'cli.opt.csr-country')
+    .option('--state <name>', 'cli.opt.csr-state')
+    .option('--locality <name>', 'cli.opt.csr-locality')
+    .option('--email <address>', 'cli.opt.csr-subject-email')
+    .option('--key-algorithm <algorithm>', 'cli.opt.csr-key-algorithm')
+    .option('--key-usage <usage>...', 'cli.opt.csr-key-usage')
+    .option('--eku <usage>...', 'cli.opt.csr-eku')
+    .actionCtx(async (options, args, ctx) => {
+        try {
+            bootstrap(options);
+            const commonName = positional(args, 'open-ssl csr-create <common-name> [--san <dns>...]');
+            const detail = ssl.csrCreate({
+                commonName,
+                organization: stringOption(options, 'organization'),
+                organizationalUnit: stringOption(options, 'organizational-unit'),
+                country: stringOption(options, 'country'),
+                state: stringOption(options, 'state'),
+                locality: stringOption(options, 'locality'),
+                emailAddress: stringOption(options, 'email'),
+                dnsNames: stringArrayOption(options, 'san'),
+                ipAddresses: stringArrayOption(options, 'ip'),
+                emails: stringArrayOption(options, 'san-email'),
+                uris: stringArrayOption(options, 'uri'),
+                keyAlgorithm: keyAlgorithmOption(options),
+                keyUsages: optionalStringArrayOption(options, 'key-usage') as CsrKeyUsage[] | undefined,
+                extendedKeyUsages: optionalStringArrayOption(options, 'eku') as CsrExtendedKeyUsage[] | undefined,
+            });
+            emit(ctx, detail, formatCsr(detail));
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('csr-list', 'cli.cmd.csr-list')
+    .actionCtx(async (options, _args, ctx) => {
+        try {
+            bootstrap(options);
+            const items = ssl.csrList();
+            emit(ctx, items, formatCsrList(items));
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('csr-inspect', 'cli.cmd.csr-inspect')
+    .actionCtx(async (options, args, ctx) => {
+        try {
+            bootstrap(options);
+            const id = positional(args, 'open-ssl csr-inspect <id>');
+            const detail = ssl.csrInspect({ id });
+            emit(ctx, detail, formatCsr(detail));
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('csr-delete', 'cli.cmd.csr-delete')
+    .option('--dry-run', 'cli.opt.dry-run')
+    .actionCtx(async (options, args, ctx) => {
+        try {
+            bootstrap(options);
+            if (flag(options, 'dry-run')) {
+                ctx.stderr('dry-run: no records removed');
+                return EXIT.OK;
+            }
+            const id = positional(args, 'open-ssl csr-delete <id>');
+            const result = ssl.csrDelete({ id });
+            emit(ctx, result, `deleted CSR ${result.deleted}`);
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('api-key-list', 'cli.cmd.api-key-list')
+    .option('--project <path>', 'cli.opt.project')
+    .actionCtx(async (options, _args, ctx) => {
+        try {
+            bootstrap(options);
+            const items = ssl.apiKeyList({ projectRoot: stringOption(options, 'project') });
+            emit(ctx, items, formatApiKeys(items));
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('api-key-set', 'cli.cmd.api-key-set')
+    .option('--provider <id>', 'cli.opt.provider')
+    .option('--token <token>', 'cli.opt.token')
+    .option('--project <path>', 'cli.opt.project')
+    .option('--dry-run', 'cli.opt.dry-run')
+    .actionCtx(async (options, args, ctx) => {
+        try {
+            bootstrap(options);
+            const provider = stringOption(options, 'provider') ?? args[0]?.trim();
+            const token = stringOption(options, 'token');
+            if (!provider) throw new AppError({ code: 'invalid_argument', message: 'usage: open-ssl api-key-set <provider> --token <token>' });
+            if (!token) throw new AppError({ code: 'invalid_argument', message: '`--token <token>` is required' });
+            if (flag(options, 'dry-run')) {
+                ctx.stderr(`dry-run: would set the API key for ${provider}`);
+                return EXIT.OK;
+            }
+            const summary = ssl.apiKeySet({ provider, token, projectRoot: stringOption(options, 'project') });
+            emit(ctx, summary, `${summary.provider}: ${summary.tokenPreview}`);
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('api-key-delete', 'cli.cmd.api-key-delete')
+    .option('--provider <id>', 'cli.opt.provider')
+    .option('--project <path>', 'cli.opt.project')
+    .option('--dry-run', 'cli.opt.dry-run')
+    .actionCtx(async (options, args, ctx) => {
+        try {
+            bootstrap(options);
+            const provider = stringOption(options, 'provider') ?? args[0]?.trim();
+            if (!provider) throw new AppError({ code: 'invalid_argument', message: 'usage: open-ssl api-key-delete <provider>' });
+            if (flag(options, 'dry-run')) {
+                ctx.stderr(`dry-run: would delete the API key for ${provider}`);
+                return EXIT.OK;
+            }
+            const result = ssl.apiKeyDelete({ provider, projectRoot: stringOption(options, 'project') });
+            emit(ctx, result, `deleted API key for ${result.provider}`);
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
+cli.command('certificate-list', 'cli.cmd.certificate-list')
+    .option('--project <path>', 'cli.opt.project')
+    .actionCtx(async (options, _args, ctx) => {
+        try {
+            bootstrap(options);
+            const list = ssl.certificateList({ projectRoot: stringOption(options, 'project') });
+            emit(ctx, list, formatCertificates(list));
+            return EXIT.OK;
+        }
+        catch (error) {
+            return fail(ctx, error);
+        }
+    });
+
 for (const [id, mutating] of [
     ['certificate-inspect', false],
     ['certificate-issue', true],
     ['certificate-renew', true],
     ['certificate-revoke', true],
     ['ca-create', true],
-    ['csr-create', true],
     ['private-key-store', true],
     ['certificate-store', true],
     ['remote-agent', true],

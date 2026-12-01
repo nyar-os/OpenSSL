@@ -21,7 +21,11 @@ const ssl = new OpenSSL({
 const report = ssl.capabilities();
 console.log(report.items.map((item) => [item.id, item.state]));
 
-// Skeleton round: every domain capability refuses with `not_implemented`.
+// Available today: ACME issuance, certificate listing, CSR library, and DNS API keys.
+const csr = ssl.csrCreate({ commonName: 'example.com', dnsNames: ['www.example.com'] });
+console.log(ssl.csrList(), ssl.apiKeyList(), ssl.certificateList());
+
+// Unimplemented capabilities still refuse with `not_implemented`.
 ssl.invoke('certificate-inspect');
 ```
 

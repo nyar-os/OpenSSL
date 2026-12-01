@@ -1,0 +1,156 @@
+<template>
+    <div class="page">
+        <div class="page-head">
+            <div class="eyebrow">Audit</div>
+            <h1>Capability audit trail</h1>
+            <p>Every host operation is recorded through the shared `wae.audit/v0` facility. Tokens and secrets are redacted before an entry is written.</p>
+        </div>
+
+        <div class="toolbar">
+            <Button type="button" :loading="loading" :disabled="loading" @click="refresh">Query</Button>
+            <span class="pill">{{ auditCountLabel }}</span>
+        </div>
+
+        <Alert v-if="error" tone="danger" roleName="alert" title="Request failed" :description="error" />
+        <Alert v-else-if="status" tone="info" roleName="status" title="Status" :description="status" />
+
+        <div class="card">
+            <div class="form-grid">
+                <label class="field">
+                    <span>Actor kind</span>
+                    <select v-model="kind">
+                        <option value="">any</option>
+                        <option value="user">user</option>
+                        <option value="agent">agent</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>Capability</span>
+                    <input v-model="capability" placeholder="e.g. csr-create" />
+                </label>
+                <label class="field">
+                    <span>Limit</span>
+                    <input v-model="limitText" inputmode="numeric" placeholder="100" />
+                </label>
+            </div>
+        </div>
+
+        <div class="card">
+            <p v-if="!entries.length" class="note">No audit records match the filter.</p>
+            <div v-else style="overflow-x: auto">
+                <table class="data-table">
+                    <thead>
+                        <tr><th>Time</th><th>Actor</th><th>Capability</th><th>Mode</th><th>Result</th><th>Targets</th><th>Duration</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr v-for="(entry, index) in entries" :key="index">
+                            <td class="mono">{{ entryTime(entry) }}</td>
+                            <td>{{ actorLabel(entry) }}</td>
+                            <td class="mono">{{ entry.capability }}</td>
+                            <td><span class="pill">{{ modeLabel(entry) }}</span></td>
+                            <td>
+                                <span class="pill" :class="resultTone(entry)">{{ resultLabel(entry) }}</span>
+                                <div v-if="entryErrorCode(entry)" class="mono muted">{{ entryErrorCode(entry) }}</div>
+                            </td>
+                            <td>{{ targetsLabel(entry) }}</td>
+                            <td class="mono">{{ durationMs(entry) }} ms</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</template>
+
+<script client>
+import { call } from "../lib/ipc.ts";
+import { announceRoute } from "../lib/nav.ts";
+
+export default class AuditPage {
+    loading = false;
+    error = "";
+    status = "";
+    entries: any[] = [];
+    kind = "";
+    capability = "";
+    limitText = "100";
+
+    onMount() {
+        announceRoute("audit");
+        this.refresh();
+    }
+
+    async refresh() {
+        this.loading = true;
+        this.error = "";
+        this.status = "";
+        try {
+            const limit = Number(this.limitText);
+            const payload: Record<string, any> = {};
+            if (this.kind) payload.kind = this.kind;
+            if (this.capability.trim()) payload.capability = this.capability.trim();
+            if (Number.isInteger(limit) && limit > 0) payload.limit = limit;
+            const result = await call("audit.query", payload);
+            this.entries = Array.isArray(result.items) ? result.items : [];
+            this.status = `Loaded ${this.entries.length} audit records.`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    formatTime(ms: number) {
+        if (!ms) return "—";
+        return new Date(ms).toISOString().replace(".000Z", "Z");
+    }
+
+    get auditCountLabel() {
+        return `${this.entries.length} record${this.entries.length === 1 ? "" : "s"}`;
+    }
+
+    entryTime(entry: any) {
+        return this.formatTime(entry.timestampMs ?? entry.timestamp_ms);
+    }
+
+    modeLabel(entry: any) {
+        return entry.mode || "—";
+    }
+
+    entryErrorCode(entry: any) {
+        return entry.errorCode || entry.error_code || "";
+    }
+
+    durationMs(entry: any) {
+        return entry.durationMs ?? entry.duration_ms ?? 0;
+    }
+
+    actorLabel(entry: any) {
+        const actor = entry.actor || {};
+        const kind = actor.kind || "user";
+        const id = actor.id || "unknown";
+        return `${id} (${kind})`;
+    }
+
+    resultLabel(entry: any) {
+        const result = entry.result || entry.outcome;
+        if (!result) return "success";
+        return typeof result === "string" ? result : (result.status || result.kind || "recorded");
+    }
+
+    resultTone(entry: any) {
+        const label = String(this.resultLabel(entry)).toLowerCase();
+        return label.includes("fail") || label.includes("denied") ? "pill--danger" : "pill--ok";
+    }
+
+    targetsLabel(entry: any) {
+        const targets = entry.targets;
+        if (!targets) return "—";
+        if (typeof targets === "string") return targets;
+        const parts = [];
+        if (targets.count !== undefined) parts.push(`${targets.count}`);
+        if (targets.summary) parts.push(String(targets.summary));
+        return parts.length ? parts.join(" · ") : "—";
+    }
+}
+</script>

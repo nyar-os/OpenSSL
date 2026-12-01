@@ -1,0 +1,154 @@
+<template>
+    <div class="page">
+        <div class="page-head">
+            <div class="eyebrow">API keys</div>
+            <h1>DNS provider credentials</h1>
+            <p>Provider tokens live in the user-level YYDB file under <span class="mono">~/.open-ssl</span>. The host writes them there and never returns a token body, only a masked preview. A project secrets file is only an explicit override.</p>
+        </div>
+
+        <div class="toolbar">
+            <Button type="button" :loading="loading" :disabled="loading" @click="refresh">Refresh keys</Button>
+            <span class="pill">{{ items.length }} configured</span>
+        </div>
+
+        <Alert v-if="error" tone="danger" roleName="alert" title="Request failed" :description="error" />
+        <Alert v-else-if="status" tone="info" roleName="status" title="Status" :description="status" />
+
+        <div class="split">
+            <div class="card">
+                <h2>Set or rotate a key</h2>
+                <p class="card-note">Saving an existing provider replaces its token; other providers are preserved.</p>
+                <div class="form-grid">
+                    <label class="field field--wide">
+                        <span>Provider</span>
+                        <input v-model="provider" placeholder="cloudflare" />
+                    </label>
+                    <label class="field field--wide">
+                        <span>API token</span>
+                        <input v-model="token" type="password" autocomplete="off" spellcheck="false" placeholder="paste the provider token" />
+                    </label>
+                </div>
+                <div class="toolbar" style="margin-top: 0.8rem">
+                    <Button type="button" :loading="saving" :disabled="saving" @click="save">Save token</Button>
+                </div>
+                <dl class="facts" style="margin-top: 0.9rem">
+                    <dt>Database</dt>
+                    <dd class="mono">{{ databaseLabel }}</dd>
+                </dl>
+                <p class="note" style="margin-top: 0.6rem">The token is not echoed into the page, logs, or audit records. After saving, the list only shows a four-character tail.</p>
+            </div>
+
+            <div class="card">
+                <h2>Configured providers</h2>
+                <p class="card-note">A missing provider is simply not listed.</p>
+                <p v-if="!items.length" class="note">No provider token configured yet.</p>
+                <table v-else class="data-table">
+                    <thead>
+                        <tr><th>Provider</th><th>Token</th><th>Length</th><th>Actions</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr v-for="item in items" :key="item.provider">
+                            <td><span class="pill pill--ok">{{ item.provider }}</span></td>
+                            <td class="mono">{{ item.tokenPreview }}</td>
+                            <td>{{ item.tokenLength }}</td>
+                            <td>
+                                <div class="row-actions">
+                                    <button type="button" class="link-btn" @click="rotate(item)">Rotate</button>
+                                    <button type="button" class="link-btn link-btn--danger" @click="remove(item)">Delete</button>
+                                </div>
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <p class="note">
+            The cloudflare provider is used for DNS-01 challenges. A manual provider needs no API key at all; the UI returns the TXT records and waits for you to resume the order.
+        </p>
+    </div>
+</template>
+
+<script client>
+import { call } from "../lib/ipc.ts";
+import { announceRoute } from "../lib/nav.ts";
+
+export default class ApiKeysPage {
+    loading = false;
+    saving = false;
+    error = "";
+    status = "";
+    items: any[] = [];
+    provider = "cloudflare";
+    token = "";
+    database = "";
+
+    onMount() {
+        announceRoute("api-keys");
+        this.refresh();
+    }
+
+    async refresh() {
+        this.loading = true;
+        this.error = "";
+        try {
+            const [items, project] = await Promise.all([call("apiKey.list"), call("project")]);
+            this.items = Array.isArray(items) ? items : [];
+            this.database = String(project.dbPath || "");
+            this.status = "Provider keys reloaded.";
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    async save() {
+        this.error = "";
+        this.status = "";
+        const provider = this.provider.trim();
+        if (!provider) {
+            this.error = "provider id is required";
+            return;
+        }
+        if (!this.token) {
+            this.error = "API token is required";
+            return;
+        }
+        try {
+            this.saving = true;
+            const summary = await call("apiKey.set", { provider, token: this.token });
+            this.token = "";
+            await this.refresh();
+            this.status = `Saved ${summary.provider} (${summary.tokenPreview}).`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.saving = false;
+        }
+    }
+
+    rotate(item: any) {
+        this.provider = item.provider;
+        this.token = "";
+        this.status = `Enter a new token for ${item.provider}, then save.`;
+    }
+
+    async remove(item: any) {
+        if (!item || !item.provider) return;
+        if (typeof window !== "undefined" && !window.confirm(`Delete the API key for ${item.provider}?`)) return;
+        this.error = "";
+        try {
+            await call("apiKey.delete", { provider: item.provider });
+            await this.refresh();
+            this.status = `Deleted the API key for ${item.provider}.`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        }
+    }
+
+    get databaseLabel() {
+        return this.database || "—";
+    }
+}
+</script>

@@ -3,7 +3,8 @@
     "private": true,
     "type": "module",
     "packageManager": "pnpm@10.28.0",
-    "description": "OpenSSL workspace: Rust crates, npm application packages, CLI, skills, and VMZ UI",
+    "description": "OpenSSL workspace: certificate lifecycle toolkit with X.509 PKI and ACME issuance",
+    "keywords": ["x509", "acme", "certificate", "pki", "dns-challenge"],
     "license": "Apache-2.0",
     "engines": {
         "node": ">=22"

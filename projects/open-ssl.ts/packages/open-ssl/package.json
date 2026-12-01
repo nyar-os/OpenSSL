@@ -1,7 +1,7 @@
 {
     "name": "@wae/open-ssl",
     "version": "0.0.0",
-    "description": "OpenSSL library and `open-ssl` command over native capabilities",
+    "description": "OpenSSL library and `open-ssl` command over built-in engine",
     "license": "Apache-2.0",
     "type": "module",
     "engines": {
@@ -24,7 +24,8 @@
         "Readme.md"
     ],
     "scripts": {
-        "build": "tsc -p tsconfig.json"
+        "build": "tsc -p tsconfig.json",
+        "test": "pnpm run build && node --test test/errors.test.mjs"
     },
     "dependencies": {
         "@wae/commander": "0.0.7"

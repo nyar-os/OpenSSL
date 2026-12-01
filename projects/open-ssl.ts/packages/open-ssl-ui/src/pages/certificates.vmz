@@ -1,0 +1,378 @@
+<template>
+    <div class="page">
+        <div class="page-head">
+            <div class="eyebrow">Certificates</div>
+            <h1>Delivered generations and issuance</h1>
+            <p>Plan reads local state only. Issue runs the ACME state machine over the product-owned transport and writes a new generation under the project state directory.</p>
+        </div>
+
+        <div class="toolbar">
+            <Button type="button" :loading="loading" :disabled="loading" @click="refresh">Refresh list</Button>
+            <span class="pill" :class="currentPillClass">current: {{ currentGenerationLabel }}</span>
+        </div>
+
+        <Alert v-if="error" tone="danger" roleName="alert" title="Request failed" :description="error" />
+        <Alert v-else-if="status" tone="info" roleName="status" title="Status" :description="status" />
+
+        <div class="split">
+            <div class="card">
+                <h2>Issue a certificate</h2>
+                <p class="card-note">Empty provider, zone, and contact fields fall back to `open-ssl.json`, then to the manual default.</p>
+                <div class="form-grid">
+                    <label class="field field--wide">
+                        <span>Domains</span>
+                        <textarea v-model="identifiersText" placeholder="example.com&#10;www.example.com"></textarea>
+                    </label>
+                    <label class="field">
+                        <span>Directory</span>
+                        <select v-model="kind">
+                            <option value="staging">staging</option>
+                            <option value="production">production</option>
+                        </select>
+                    </label>
+                    <label class="field">
+                        <span>DNS provider</span>
+                        <select v-model="dnsProvider">
+                            <option value="manual">manual</option>
+                            <option value="cloudflare">cloudflare</option>
+                        </select>
+                    </label>
+                    <label class="field">
+                        <span>Zone name</span>
+                        <input v-model="zoneName" placeholder="example.com" />
+                    </label>
+                    <label class="field">
+                        <span>Zone id</span>
+                        <input v-model="zoneId" placeholder="optional" />
+                    </label>
+                    <label class="field field--wide">
+                        <span>Account contact</span>
+                        <input v-model="contactText" placeholder="mailto:ops@example.com" />
+                    </label>
+                </div>
+                <div class="toolbar" style="margin-top: 0.8rem">
+                    <Button type="button" variant="secondary" :loading="planning" :disabled="busy" @click="plan">Plan</Button>
+                    <Button type="button" :loading="issuing" :disabled="busy" @click="issue">Issue now</Button>
+                </div>
+
+                <div v-if="planResult" style="margin-top: 0.9rem">
+                    <h2>Plan</h2>
+                    <dl class="facts">
+                        <dt>Identifiers</dt>
+                        <dd>{{ planIdentifiersLabel }}</dd>
+                        <dt>Directory</dt>
+                        <dd>{{ planResult.kind }} · {{ planResult.dnsProvider }}</dd>
+                        <dt>Secrets</dt>
+                        <dd class="mono">{{ planResult.secretsFile }} <span class="pill" :class="planSecretsClass">{{ planSecretsLabel }}</span></dd>
+                        <dt>DNS token</dt>
+                        <dd><span class="pill" :class="planTokenClass">{{ planTokenLabel }}</span></dd>
+                        <dt>Account</dt>
+                        <dd>{{ planAccountLabel }}</dd>
+                        <dt v-if="planResult.pendingOrder">Pending order</dt>
+                        <dd v-if="planResult.pendingOrder" class="mono">{{ planResult.pendingOrder }}</dd>
+                    </dl>
+                    <ul class="record-list">
+                        <li v-for="(note, index) in planNotes" :key="index">{{ note }}</li>
+                    </ul>
+                </div>
+
+                <div v-if="actionRequired" class="banner banner--warn" style="margin-top: 0.9rem">
+                    Manual DNS records are required before the order can finish. Place these TXT records, then resume with the action id.
+                    <ul class="record-list">
+                        <li v-for="(record, index) in actionRecords" :key="index">{{ record.fqdn }} → {{ record.value }}</li>
+                    </ul>
+                    <div class="form-grid" style="margin-top: 0.6rem">
+                        <label class="field field--wide">
+                            <span>Action id</span>
+                            <input v-model="resumeActionId" :placeholder="actionRequired.actionId" />
+                        </label>
+                    </div>
+                    <div class="toolbar" style="margin-top: 0.55rem">
+                        <Button type="button" :loading="issuing" :disabled="issuing" @click="resume">Resume order</Button>
+                    </div>
+                </div>
+
+                <div v-if="issueReport" style="margin-top: 0.9rem">
+                    <h2>Delivered</h2>
+                    <dl class="facts">
+                        <dt>Generation</dt>
+                        <dd class="mono">{{ issueReport.generation }}</dd>
+                        <dt>SANs</dt>
+                        <dd>{{ issueSansLabel }}</dd>
+                        <dt>SHA-256</dt>
+                        <dd class="mono">{{ issueReport.certificateSha256 }}</dd>
+                        <dt>Valid</dt>
+                        <dd>{{ formatDate(issueReport.notBeforeUnix) }} → {{ formatDate(issueReport.notAfterUnix) }}</dd>
+                        <dt>Certificate</dt>
+                        <dd class="mono">{{ pathOf(issueReport, "certificate") }}</dd>
+                        <dt>Chain</dt>
+                        <dd class="mono">{{ pathOf(issueReport, "chain") }}</dd>
+                        <dt>Private key</dt>
+                        <dd class="mono">{{ pathOf(issueReport, "privateKey") }}</dd>
+                        <dt>DNS records removed</dt>
+                        <dd>{{ issueReport.dnsRecordsRemoved }}</dd>
+                    </dl>
+                    <ul class="record-list" v-if="manualRecords.length">
+                        <li v-for="(record, index) in manualRecords" :key="index">remove TXT {{ record.fqdn }} → {{ record.value }}</li>
+                    </ul>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Generations</h2>
+                <p class="card-note">The `current` pointer always selects one immutable generation.</p>
+                <p v-if="!items.length" class="note">No delivered certificate yet.</p>
+                <table v-else class="data-table">
+                    <thead>
+                        <tr><th>Generation</th><th>Status</th><th>SANs</th><th>Not after</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr v-for="item in items" :key="item.id" :class="rowClass(item)">
+                            <td class="mono">
+                                <button type="button" class="link-btn" @click="select(item)">{{ item.id }}</button>
+                            </td>
+                            <td><span class="pill" :class="generationPillClass(item)">{{ generationState(item) }}</span></td>
+                            <td>{{ sansLabel(item) }}</td>
+                            <td class="mono">{{ formatDate(item.notAfterUnix) }}</td>
+                        </tr>
+                    </tbody>
+                </table>
+
+                <div v-if="selected" style="margin-top: 0.9rem">
+                    <h2>Selected generation</h2>
+                    <dl class="facts">
+                        <dt>Subject</dt>
+                        <dd>{{ selected.subject }}</dd>
+                        <dt>Issuer</dt>
+                        <dd>{{ selected.issuer }}</dd>
+                        <dt>SHA-256</dt>
+                        <dd class="mono">{{ selected.certificateSha256 }}</dd>
+                        <dt>Certificate</dt>
+                        <dd class="mono">{{ pathOf(selected, "certificate") }}</dd>
+                        <dt>Chain</dt>
+                        <dd class="mono">{{ pathOf(selected, "chain") }}</dd>
+                        <dt>Private key</dt>
+                        <dd class="mono">{{ pathOf(selected, "privateKey") }}</dd>
+                    </dl>
+                </div>
+            </div>
+        </div>
+    </div>
+</template>
+
+<script client>
+import { call } from "../lib/ipc.ts";
+import { announceRoute } from "../lib/nav.ts";
+
+export default class CertificatesPage {
+    loading = false;
+    planning = false;
+    issuing = false;
+    error = "";
+    status = "";
+    items: any[] = [];
+    currentGeneration = "";
+    selected: any = null;
+    identifiersText = "";
+    kind = "staging";
+    dnsProvider = "manual";
+    zoneName = "";
+    zoneId = "";
+    contactText = "";
+    planResult: any = null;
+    issueReport: any = null;
+    actionRequired: any = null;
+    resumeActionId = "";
+
+    onMount() {
+        announceRoute("certificates");
+        this.refresh();
+    }
+
+    async refresh() {
+        this.loading = true;
+        this.error = "";
+        try {
+            const result = await call("certificate.list");
+            this.items = Array.isArray(result.items) ? result.items : [];
+            this.currentGeneration = String(result.current || "");
+            if (this.selected) this.selected = this.items.find((item) => item.id === this.selected.id) || null;
+            this.status = "Certificate generations reloaded.";
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    parseList(text: string): string[] {
+        return String(text || "")
+            .split(/[\s,]+/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+    }
+
+    payload() {
+        const identifiers = this.parseList(this.identifiersText);
+        if (!identifiers.length) throw new Error("enter at least one domain");
+        const payload: Record<string, any> = {
+            identifiers,
+            kind: this.kind,
+            dnsProvider: this.dnsProvider,
+            contact: this.parseList(this.contactText),
+        };
+        if (this.zoneName.trim()) payload.dnsZoneName = this.zoneName.trim();
+        if (this.zoneId.trim()) payload.dnsZoneId = this.zoneId.trim();
+        return payload;
+    }
+
+    async plan() {
+        this.error = "";
+        this.status = "";
+        this.issueReport = null;
+        this.actionRequired = null;
+        try {
+            this.planning = true;
+            this.planResult = await call("acme.plan", this.payload());
+            this.status = "Plan loaded. No CA, DNS record, or key was touched.";
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.planning = false;
+        }
+    }
+
+    async issue() {
+        this.error = "";
+        this.status = "";
+        this.issueReport = null;
+        this.actionRequired = null;
+        try {
+            this.issuing = true;
+            const outcome = await call("acme.issue", { ...this.payload(), dryRun: false });
+            await this.applyOutcome(outcome);
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.issuing = false;
+        }
+    }
+
+    async resume() {
+        this.error = "";
+        this.status = "";
+        try {
+            this.issuing = true;
+            const action = this.resumeActionId.trim() || (this.actionRequired && this.actionRequired.actionId);
+            if (!action) throw new Error("action id is required");
+            const outcome = await call("acme.issue", { ...this.payload(), dryRun: false, action });
+            await this.applyOutcome(outcome);
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.issuing = false;
+        }
+    }
+
+    async applyOutcome(outcome: any) {
+        if (outcome.actionRequired) {
+            this.actionRequired = outcome.actionRequired;
+            this.resumeActionId = outcome.actionRequired.actionId || "";
+            this.status = "Manual DNS records are required. Add them, then resume.";
+            return;
+        }
+        if (outcome.report) {
+            this.issueReport = outcome.report;
+            this.actionRequired = null;
+            await this.refresh();
+            this.status = `Delivered generation ${outcome.report.generation}.`;
+            return;
+        }
+        this.status = "No report was returned.";
+    }
+
+    select(item: any) {
+        this.selected = item;
+    }
+
+    formatDate(unix: number) {
+        if (!unix) return "—";
+        return new Date(unix * 1000).toISOString().replace(".000Z", "Z");
+    }
+
+    get currentGenerationLabel() {
+        return this.currentGeneration || "none";
+    }
+
+    get busy() {
+        return this.planning || this.issuing;
+    }
+
+    get currentPillClass() {
+        return this.currentGeneration ? "pill--ok" : "pill--warn";
+    }
+
+    get planIdentifiersLabel() {
+        const identifiers = this.planResult && Array.isArray(this.planResult.identifiers) ? this.planResult.identifiers : [];
+        return identifiers.join(", ");
+    }
+
+    get planNotes() {
+        return this.planResult && Array.isArray(this.planResult.requiredSansNote) ? this.planResult.requiredSansNote : [];
+    }
+
+    get planSecretsClass() {
+        return this.planResult && this.planResult.secretsAvailable ? "pill--ok" : "pill--warn";
+    }
+
+    get planSecretsLabel() {
+        return this.planResult && this.planResult.secretsAvailable ? "valid" : "missing or invalid";
+    }
+
+    get planTokenClass() {
+        return this.planResult && this.planResult.dnsTokenAvailable ? "pill--ok" : "pill--warn";
+    }
+
+    get planTokenLabel() {
+        return this.planResult && this.planResult.dnsTokenAvailable ? "available" : "missing";
+    }
+
+    get planAccountLabel() {
+        return this.planResult && this.planResult.existingAccount ? "reusable" : "will be created";
+    }
+
+    get issueSansLabel() {
+        const sans = this.issueReport && Array.isArray(this.issueReport.sans) ? this.issueReport.sans : [];
+        return sans.join(", ");
+    }
+
+    get actionRecords() {
+        return this.actionRequired && Array.isArray(this.actionRequired.records) ? this.actionRequired.records : [];
+    }
+
+    get manualRecords() {
+        return this.issueReport && Array.isArray(this.issueReport.manualRecordsToRemove) ? this.issueReport.manualRecordsToRemove : [];
+    }
+
+    rowClass(item: any) {
+        return this.selected && this.selected.id === item.id ? "is-selected" : "";
+    }
+
+    generationState(item: any) {
+        return item && item.current ? "current" : "archived";
+    }
+
+    generationPillClass(item: any) {
+        return item && item.current ? "pill--ok" : "";
+    }
+
+    sansLabel(item: any) {
+        const sans = item && Array.isArray(item.sans) ? item.sans : [];
+        return sans.join(", ");
+    }
+
+    pathOf(item: any, key: string) {
+        return item && item.paths ? item.paths[key] || "" : "";
+    }
+}
+</script>

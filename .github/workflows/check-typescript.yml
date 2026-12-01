@@ -23,6 +23,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build TS
         run: pnpm run build:ts
+      - name: Test TS
+        run: pnpm --filter @wae/open-ssl test
       - name: Build UI
         run: pnpm run build:ui
       # `wae build` also audits the agent skills against the real CLI tree. That

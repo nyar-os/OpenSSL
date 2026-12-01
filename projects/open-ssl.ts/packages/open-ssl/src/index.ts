@@ -7,9 +7,32 @@
  * `@wae/commander` assembly over this class, and it owns no protocol logic.
  */
 import { AppError, fromNativeError } from './errors.js';
-import { loadNative, type AcmeIssueOptions, type AcmeTargetOptions } from './native.js';
+import {
+    loadNative,
+    type AcmeIssueOptions,
+    type AcmeTargetOptions,
+    type ApiKeyDeleteOptions,
+    type ApiKeySetOptions,
+    type CsrCreateOptions,
+    type CsrExtendedKeyUsage,
+    type CsrIdOptions,
+    type CsrKeyAlgorithm,
+    type CsrKeyUsage,
+    type ProjectOptions,
+} from './native.js';
 
-export type { AcmeIssueOptions, AcmeTargetOptions } from './native.js';
+export type {
+    AcmeIssueOptions,
+    AcmeTargetOptions,
+    ApiKeyDeleteOptions,
+    ApiKeySetOptions,
+    CsrCreateOptions,
+    CsrExtendedKeyUsage,
+    CsrIdOptions,
+    CsrKeyAlgorithm,
+    CsrKeyUsage,
+    ProjectOptions,
+} from './native.js';
 
 /** Local-only issuance plan returned by `acmePlan` and by a dry run. */
 export interface AcmePlan {
@@ -70,6 +93,64 @@ export interface AcmeIssueOutcome {
     actionRequired?: AcmeActionRequired;
 }
 
+/** One stored certificate signing request. */
+export interface CsrRecord {
+    id: string;
+    commonName: string;
+    organization: string | null;
+    organizationalUnit: string | null;
+    country: string | null;
+    state: string | null;
+    locality: string | null;
+    emailAddress: string | null;
+    dnsNames: string[];
+    ipAddresses: string[];
+    emails: string[];
+    uris: string[];
+    keyAlgorithm: 'p256' | 'p384';
+    keyUsages: string[];
+    extendedKeyUsages: string[];
+    requestSha256: string;
+    createdUnix: number;
+}
+
+/** One request plus its re-verified PEM body and storage location. */
+export interface CsrDetail extends CsrRecord {
+    subject: string;
+    requestPem: string;
+    /** The YYDB file the request lives in. */
+    storage: string;
+    /** The private key was stored together with the request (body never returned). */
+    keyStored: boolean;
+}
+
+/** One configured DNS provider token; the value is always masked. */
+export interface ApiKeySummary {
+    provider: string;
+    configured: boolean;
+    tokenPreview: string;
+    tokenLength: number;
+}
+
+/** One delivered certificate generation with public certificate facts. */
+export interface CertificateSummary {
+    id: string;
+    certificateSha256: string;
+    notAfterUnix: number;
+    createdUnix: number;
+    current: boolean;
+    subject: string;
+    issuer: string;
+    sans: string[];
+    paths: AcmeGenerationPaths;
+}
+
+/** Delivered generations plus the id `current` points at. */
+export interface CertificateList {
+    items: CertificateSummary[];
+    current: string | null;
+}
+
 /** Capability availability states. `null` means available. */
 export type CapabilityState = 'unsupported_platform' | 'not_implemented' | 'dependency_blocked';
 
@@ -96,6 +177,8 @@ export interface CapabilitiesReport {
 export interface GuiOptions {
     contentDir?: string;
     title?: string;
+    /** Project root the GUI shell binds to; defaults to the working directory. */
+    projectRoot?: string;
 }
 
 /** Caller identity used by the shared audit facility. */
@@ -212,6 +295,46 @@ export class OpenSSL {
         return this.#invoke(() => loadNative().acmeIssue({ ...options }) as AcmeIssueOutcome);
     }
 
+    /** Create and persist one CSR together with its private key. */
+    csrCreate(options: CsrCreateOptions): CsrDetail {
+        return this.#invoke(() => loadNative().csrCreate({ ...options }) as CsrDetail);
+    }
+
+    /** List persisted CSRs, newest first. */
+    csrList(options: ProjectOptions = {}): CsrRecord[] {
+        return this.#invoke(() => loadNative().csrList({ ...options }) as CsrRecord[]);
+    }
+
+    /** Re-verify one CSR and return its PEM body and controlled paths. */
+    csrInspect(options: CsrIdOptions): CsrDetail {
+        return this.#invoke(() => loadNative().csrInspect({ ...options }) as CsrDetail);
+    }
+
+    /** Delete one CSR together with its private key. */
+    csrDelete(options: CsrIdOptions): { ok: true; deleted: string } {
+        return this.#invoke(() => loadNative().csrDelete({ ...options }) as { ok: true; deleted: string });
+    }
+
+    /** List configured DNS provider tokens with masked values only. */
+    apiKeyList(options: ProjectOptions = {}): ApiKeySummary[] {
+        return this.#invoke(() => loadNative().apiKeyList({ ...options }) as ApiKeySummary[]);
+    }
+
+    /** Create or rotate one DNS provider token. The token never appears in audit records. */
+    apiKeySet(options: ApiKeySetOptions): ApiKeySummary {
+        return this.#invoke(() => loadNative().apiKeySet({ ...options }) as ApiKeySummary);
+    }
+
+    /** Remove one DNS provider token. */
+    apiKeyDelete(options: ApiKeyDeleteOptions): { ok: true; provider: string } {
+        return this.#invoke(() => loadNative().apiKeyDelete({ ...options }) as { ok: true; provider: string });
+    }
+
+    /** List delivered certificate generations with public certificate facts. */
+    certificateList(options: ProjectOptions = {}): CertificateList {
+        return this.#invoke(() => loadNative().certificateList({ ...options }) as CertificateList);
+    }
+
     /** Configure the shared audit facility, defaulting to the constructor actor. */
     configureAudit(actor: AuditActor = this.#defaults.actor ?? {}): OkResult {
         return this.#invoke(() => loadNative().configureAudit({ ...actor }) as OkResult);
@@ -224,8 +347,8 @@ export class OpenSSL {
     }
 
     /** Open the GUI window. */
-    openGui(options: GuiOptions = {}): { backend: string } {
-        return this.#invoke(() => loadNative().openGui({ ...options }) as { backend: string });
+    openGui(options: GuiOptions = {}): { backend: string; projectRoot: string } {
+        return this.#invoke(() => loadNative().openGui({ ...options }) as { backend: string; projectRoot: string });
     }
 
     /** Pump one GUI event batch. */
@@ -244,15 +367,30 @@ export class OpenSSL {
     }
 
     /**
+     * Serve the loopback harness channel over the open GUI window.
+     *
+     * Active only when `WAE_HARNESS_PORT` is set; returns `false` immediately
+     * otherwise. Blocks until the harness client closes the channel.
+     */
+    serveHarness(): boolean {
+        return this.#invoke(() => loadNative().serveHarness());
+    }
+
+    /**
      * Open the GUI and pump until the window closes.
      *
-     * The host owns the event loop, so the process stays alive without spawning
-     * a second runtime.
+     * Under `wae-harness run` the app instead serves the control channel, which
+     * drives this same window and pumps it for the whole session.
      */
     async runGui(options: GuiOptions = {}): Promise<string> {
         const opened = this.openGui(options);
-        while (this.pumpEvents()) {
-            await new Promise((resolve) => setTimeout(resolve, 16));
+        if (process.env.WAE_HARNESS_PORT) {
+            this.serveHarness();
+        }
+        else {
+            while (this.pumpEvents()) {
+                await new Promise((resolve) => setTimeout(resolve, 16));
+            }
         }
         this.closeGui();
         return opened.backend;

@@ -16,10 +16,11 @@ export interface NativeBindings {
     version(): string;
     capabilities(): unknown;
     invoke(capability: string, params?: unknown): unknown;
-    openGui(options?: { contentDir?: string; title?: string }): unknown;
+    openGui(options?: { contentDir?: string; title?: string; projectRoot?: string }): unknown;
     pumpEvents(): boolean;
     closeGui(): boolean;
     isGuiOpen(): boolean;
+    serveHarness(): boolean;
     configureAudit(options: {
         actorKind?: string;
         actorId?: string;
@@ -37,6 +38,14 @@ export interface NativeBindings {
     }): string;
     acmePlan(options: AcmeTargetOptions): unknown;
     acmeIssue(options: AcmeIssueOptions): unknown;
+    csrCreate(options: CsrCreateOptions): unknown;
+    csrList(options?: ProjectOptions): unknown;
+    csrInspect(options: CsrIdOptions): unknown;
+    csrDelete(options: CsrIdOptions): unknown;
+    apiKeyList(options?: ProjectOptions): unknown;
+    apiKeySet(options: ApiKeySetOptions): unknown;
+    apiKeyDelete(options: ApiKeyDeleteOptions): unknown;
+    certificateList(options?: ProjectOptions): unknown;
 }
 
 /**
@@ -67,6 +76,76 @@ export interface AcmeIssueOptions extends AcmeTargetOptions {
      * or mismatched ids are rejected.
      */
     action?: string;
+}
+
+/** Project selection shared by the non-issuance capabilities. */
+export interface ProjectOptions {
+    projectRoot?: string;
+}
+
+/** Curve choice for a new CSR key pair. */
+export type CsrKeyAlgorithm = 'p256' | 'p384';
+
+/** Key usage bits accepted by the CSR builder. */
+export type CsrKeyUsage =
+    | 'digitalSignature'
+    | 'nonRepudiation'
+    | 'keyEncipherment'
+    | 'dataEncipherment'
+    | 'keyAgreement'
+    | 'keyCertSign'
+    | 'cRLSign';
+
+/** Extended key usage purposes accepted by the CSR builder. */
+export type CsrExtendedKeyUsage =
+    | 'serverAuth'
+    | 'clientAuth'
+    | 'codeSigning'
+    | 'emailProtection'
+    | 'timeStamping'
+    | 'ocspSigning';
+
+/**
+ * Options for creating one CSR.
+ *
+ * `commonName` is the only required field. Every SAN list may be empty; when
+ * all of them are empty the common name is used as the only DNS SAN.
+ */
+export interface CsrCreateOptions extends ProjectOptions {
+    commonName: string;
+    organization?: string;
+    organizationalUnit?: string;
+    /** Two-letter country code. */
+    country?: string;
+    state?: string;
+    locality?: string;
+    /** Subject `emailAddress` attribute. */
+    emailAddress?: string;
+    dnsNames?: string[];
+    ipAddresses?: string[];
+    /** `rfc822Name` SAN entries. */
+    emails?: string[];
+    /** `uniformResourceIdentifier` SAN entries. */
+    uris?: string[];
+    keyAlgorithm?: CsrKeyAlgorithm;
+    keyUsages?: CsrKeyUsage[];
+    extendedKeyUsages?: CsrExtendedKeyUsage[];
+}
+
+/** Options addressing one stored CSR. */
+export interface CsrIdOptions extends ProjectOptions {
+    id: string;
+}
+
+/** Options for setting or rotating a DNS provider token. */
+export interface ApiKeySetOptions extends ProjectOptions {
+    provider: string;
+    token: string;
+}
+
+/** Options for deleting a DNS provider token. */
+export interface ApiKeyDeleteOptions extends ProjectOptions {
+    provider: string;
 }
 
 let cached: NativeBindings | null = null;

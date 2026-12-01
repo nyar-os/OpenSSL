@@ -1,0 +1,157 @@
+<template>
+    <div class="page">
+        <div class="page-head">
+            <div class="eyebrow">Settings</div>
+            <h1>Storage and project binding</h1>
+            <p>The console keeps the CSR library and DNS provider keys in one user-level YYDB file. Everything else is bound to the project root this window was opened with.</p>
+        </div>
+
+        <div class="toolbar">
+            <Button type="button" :loading="loading" :disabled="loading" @click="refresh">Refresh</Button>
+            <Button type="button" variant="secondary" @click="go('/csr')">Open CSR library</Button>
+            <Button type="button" variant="secondary" @click="go('/api-keys')">Open API keys</Button>
+        </div>
+
+        <Alert v-if="error" tone="danger" roleName="alert" title="Request failed" :description="error" />
+        <Alert v-else-if="status" tone="info" roleName="status" title="Status" :description="status" />
+
+        <div class="split">
+            <div class="card">
+                <h2>User storage</h2>
+                <p class="card-note">Both the CSR library and provider tokens persist here, outside any single project.</p>
+                <dl class="facts">
+                    <dt>Database</dt>
+                    <dd class="mono">{{ dbPathLabel }} <span class="pill" :class="dbPillClass">{{ dbStatusLabel }}</span></dd>
+                    <dt>Data directory</dt>
+                    <dd class="mono">{{ dataDirLabel }}</dd>
+                    <dt>CSR records</dt>
+                    <dd>{{ csrCount }}</dd>
+                    <dt>API keys</dt>
+                    <dd>{{ apiKeyCount }}</dd>
+                    <dt>Certificate generations</dt>
+                    <dd>{{ certificateCountLabel }}</dd>
+                </dl>
+                <p class="note" style="margin-top: 0.7rem">The database is a single YYDB file. Deleting it removes the CSR library and provider keys; delivered certificate files stay in the project.</p>
+            </div>
+
+            <div class="card">
+                <h2>Project binding</h2>
+                <p class="card-note">The window, issued certificates, and the optional secrets override stay scoped to this root.</p>
+                <dl class="facts">
+                    <dt>Root</dt>
+                    <dd class="mono">{{ projectRootLabel }}</dd>
+                    <dt>Namespace</dt>
+                    <dd>{{ directoryLabel }}</dd>
+                    <dt>Zone</dt>
+                    <dd>{{ zoneLabel }}</dd>
+                    <dt>Config</dt>
+                    <dd class="mono">{{ configFileLabel }} <span class="pill" :class="configPillClass">{{ configStatusLabel }}</span></dd>
+                    <dt>CLI secrets override</dt>
+                    <dd class="mono">{{ secretsFileLabel }} <span class="pill" :class="secretsPillClass">{{ secretsStatusLabel }}</span></dd>
+                </dl>
+                <p class="note" style="margin-top: 0.7rem">This window resolves provider tokens from the global YYDB only; it ignores the project `.secrets` file. A project `.secrets/open-ssl.json` is an explicit override for the CLI, which runs inside the project and otherwise falls back to the same global store.</p>
+            </div>
+        </div>
+    </div>
+</template>
+
+<script client>
+import { call } from "../lib/ipc.ts";
+import { announceRoute, navigateTo } from "../lib/nav.ts";
+
+export default class SettingsPage {
+    loading = false;
+    error = "";
+    status = "";
+    project: any = null;
+
+    onMount() {
+        announceRoute("settings");
+        this.refresh();
+    }
+
+    async refresh() {
+        this.loading = true;
+        this.error = "";
+        this.status = "";
+        try {
+            this.project = await call("project");
+            this.status = "Settings reloaded.";
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    go(path: string) {
+        navigateTo(path);
+    }
+
+    get projectRootLabel() {
+        return this.project ? String(this.project.projectRoot || "—") : "—";
+    }
+
+    get dbPathLabel() {
+        return this.project ? String(this.project.dbPath || "—") : "—";
+    }
+
+    get dataDirLabel() {
+        return this.project ? String(this.project.dataDir || "—") : "—";
+    }
+
+    get dbPillClass() {
+        return this.project && this.project.dbPresent ? "pill--ok" : "pill--warn";
+    }
+
+    get dbStatusLabel() {
+        return this.project && this.project.dbPresent ? "present" : "not created yet";
+    }
+
+    get csrCount() {
+        return this.project ? Number(this.project.csrCount || 0) : 0;
+    }
+
+    get apiKeyCount() {
+        return this.project ? Number(this.project.apiKeyCount || 0) : 0;
+    }
+
+    get certificateCountLabel() {
+        const count = this.project ? Number(this.project.certificateCount || 0) : 0;
+        return String(count);
+    }
+
+    get directoryLabel() {
+        return this.project ? `${this.project.kind} · ${this.project.dnsProvider}` : "—";
+    }
+
+    get zoneLabel() {
+        if (!this.project) return "—";
+        return String(this.project.zoneName || this.project.zoneId || "—");
+    }
+
+    get configFileLabel() {
+        return this.project ? String(this.project.configFile || "—") : "—";
+    }
+
+    get configPillClass() {
+        return this.project && this.project.configPresent ? "pill--ok" : "pill--warn";
+    }
+
+    get configStatusLabel() {
+        return this.project && this.project.configPresent ? "present" : "missing";
+    }
+
+    get secretsFileLabel() {
+        return this.project ? String(this.project.secretsFile || "—") : "—";
+    }
+
+    get secretsPillClass() {
+        return this.project && this.project.secretsPresent ? "pill--ok" : "pill--warn";
+    }
+
+    get secretsStatusLabel() {
+        return this.project && this.project.secretsPresent ? "present" : "not set";
+    }
+}
+</script>

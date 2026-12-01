@@ -1,0 +1,580 @@
+<template>
+    <div class="shell">
+        <aside class="rail">
+            <div class="brand">
+                <div class="brand-mark">OS</div>
+                <div>
+                    <div class="brand-name">OpenSSL</div>
+                    <div class="brand-sub">Certificate lifecycle</div>
+                </div>
+            </div>
+
+            <div class="nav-section">Workspace</div>
+            <nav class="nav-group">
+                <button
+                    v-for="item in navItems"
+                    :key="item.id"
+                    type="button"
+                    class="nav-item"
+                    :class="{ 'nav-item--active': active === item.id }"
+                    @click="select(item.id, item.href)"
+                >
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <path :d="item.path"></path>
+                    </svg>
+                    <span>{{ item.label }}</span>
+                </button>
+            </nav>
+
+            <div class="rail-spacer"></div>
+
+            <div class="rail-meta">
+                <div class="rail-meta__label">Project</div>
+                <div class="rail-meta__value mono" :title="projectLabel">{{ projectLabel }}</div>
+            </div>
+
+            <nav class="nav-group nav-group--footer">
+                <button type="button" class="nav-item" :class="{ 'nav-item--active': active === 'settings' }" @click="select('settings', '/settings')">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z"></path>
+                        <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.98 19a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.62 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.62 8.94a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.98 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.04 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"></path>
+                    </svg>
+                    <span>Settings</span>
+                </button>
+            </nav>
+        </aside>
+
+        <div class="content-shell">
+            <div class="topbar">
+                <span class="topbar-title mono" :title="projectLabel">{{ projectLabel }}</span>
+                <Button type="button" variant="secondary" @click="closeWindow">Close</Button>
+            </div>
+            <main class="content">
+                <slot />
+            </main>
+        </div>
+    </div>
+</template>
+
+<style>
+:root {
+    color-scheme: light;
+}
+html,
+body,
+#app {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+}
+body {
+    background: #f4f5f8;
+    color: #1c2233;
+    font-family: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+}
+.shell {
+    display: flex;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+}
+.rail {
+    display: flex;
+    flex: 0 0 15.5rem;
+    flex-direction: column;
+    gap: 0.9rem;
+    width: 15.5rem;
+    min-height: 0;
+    padding: 1rem;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-right: 1px solid #e3e6ee;
+    background: #fafbfd;
+}
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+}
+.brand-mark {
+    display: grid;
+    place-items: center;
+    width: 2.1rem;
+    height: 2.1rem;
+    border-radius: 0.65rem;
+    background: linear-gradient(140deg, #1f6feb, #7c4dff);
+    color: #fff;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.brand-name {
+    font-size: 1rem;
+    font-weight: 650;
+}
+.brand-sub {
+    color: #7b8499;
+    font-size: 0.72rem;
+}
+.nav-section {
+    margin-top: 0.4rem;
+    color: #8a93a8;
+    font-size: 0.66rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+.nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+}
+.nav-group--footer {
+    flex: 0 0 auto;
+}
+.nav-item {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    width: 100%;
+    padding: 0.52rem 0.6rem;
+    border: 0;
+    border-radius: 0.55rem;
+    background: transparent;
+    color: #4b556d;
+    font: inherit;
+    font-size: 0.82rem;
+    text-align: left;
+    cursor: pointer;
+}
+.nav-item:hover {
+    background: #eef1f7;
+    color: #1c2233;
+}
+.nav-item--active {
+    background: #e7eefc;
+    color: #1450b8;
+    font-weight: 600;
+}
+.nav-icon {
+    width: 1rem;
+    height: 1rem;
+    flex: 0 0 auto;
+}
+.rail-spacer {
+    flex: 1 1 auto;
+}
+.rail-meta {
+    padding: 0.55rem 0.6rem;
+    border: 1px solid #e6e9f1;
+    border-radius: 0.55rem;
+    background: #fff;
+}
+.rail-meta__label {
+    color: #8a93a8;
+    font-size: 0.62rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+.rail-meta__value {
+    margin-top: 0.25rem;
+    overflow: hidden;
+    color: #3d465c;
+    font-size: 0.7rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.content-shell {
+    display: flex;
+    flex: 1 1 0%;
+    flex-direction: column;
+    width: 0;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+.topbar {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    min-width: 0;
+    padding: 0.6rem 1.6rem;
+    border-bottom: 1px solid #e3e6ee;
+    background: #fff;
+}
+.topbar-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: #8a93a8;
+    font-size: 0.7rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.content {
+    flex: 1 1 auto;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    padding: 1.4rem 1.6rem 2rem;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+.page {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 74rem;
+    min-width: 0;
+}
+.page-head h1 {
+    margin: 0;
+    font-size: 1.35rem;
+    letter-spacing: -0.01em;
+}
+.page-head p {
+    margin: 0.35rem 0 0;
+    color: #7b8499;
+    font-size: 0.86rem;
+    line-height: 1.5;
+}
+.eyebrow {
+    margin-bottom: 0.25rem;
+    color: #1f6feb;
+    font-size: 0.68rem;
+    font-weight: 650;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+}
+.toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+.split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 1rem;
+    min-width: 0;
+    align-items: start;
+}
+.card {
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 1rem;
+    overflow-x: auto;
+    border: 1px solid #e6e9f1;
+    border-radius: 0.8rem;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(24 33 58 / 4%);
+}
+.card h2 {
+    margin: 0 0 0.25rem;
+    font-size: 0.95rem;
+}
+.card-note {
+    margin: 0 0 0.8rem;
+    color: #7b8499;
+    font-size: 0.76rem;
+    line-height: 1.5;
+}
+.kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+    gap: 0.7rem;
+    min-width: 0;
+}
+.kpi {
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 0.85rem 0.95rem;
+    border: 1px solid #e6e9f1;
+    border-radius: 0.75rem;
+    background: #fff;
+}
+.kpi__label {
+    color: #7b8499;
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+.kpi__value {
+    margin-top: 0.35rem;
+    font-size: 1.3rem;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+}
+.kpi__sub {
+    margin-top: 0.15rem;
+    color: #8a93a8;
+    font-size: 0.7rem;
+}
+.facts {
+    display: grid;
+    grid-template-columns: minmax(5.5rem, 8rem) minmax(0, 1fr);
+    gap: 0.4rem 0.8rem;
+    min-width: 0;
+    margin: 0;
+    font-size: 0.8rem;
+}
+.facts dt {
+    color: #7b8499;
+}
+.facts dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.78rem;
+}
+.data-table th {
+    padding: 0.5rem 0.55rem;
+    border-bottom: 1px solid #e6e9f1;
+    color: #7b8499;
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-align: left;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+.data-table td {
+    padding: 0.55rem;
+    border-bottom: 1px solid #f0f2f7;
+    vertical-align: top;
+}
+.data-table tr:last-child td {
+    border-bottom: 0;
+}
+.data-table tr.is-selected td {
+    background: #f2f6ff;
+}
+.row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+.link-btn {
+    padding: 0.18rem 0.4rem;
+    border: 1px solid #d9dfeb;
+    border-radius: 0.35rem;
+    background: #fff;
+    color: #2f5fb3;
+    font: inherit;
+    font-size: 0.72rem;
+    cursor: pointer;
+}
+.link-btn:hover {
+    border-color: #b9c8e6;
+    background: #f3f7ff;
+}
+.link-btn--danger {
+    color: #b42318;
+}
+.link-btn--danger:hover {
+    border-color: #e5b4ae;
+    background: #fff5f4;
+}
+.pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.08rem 0.42rem;
+    border-radius: 999px;
+    background: #eef1f7;
+    color: #4b556d;
+    font-size: 0.66rem;
+    white-space: nowrap;
+}
+.pill--ok {
+    background: #e7f6ed;
+    color: #18794e;
+}
+.pill--warn {
+    background: #fff4e5;
+    color: #9a5b00;
+}
+.pill--danger {
+    background: #fdecea;
+    color: #b42318;
+}
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 0.7rem;
+}
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+    font-size: 0.74rem;
+}
+.field--wide {
+    grid-column: 1 / -1;
+}
+.field span {
+    color: #5b6478;
+    font-weight: 550;
+}
+.field input,
+.field select,
+.field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.48rem 0.55rem;
+    border: 1px solid #d9dfeb;
+    border-radius: 0.45rem;
+    background: #fff;
+    color: #1c2233;
+    font: inherit;
+    font-size: 0.78rem;
+}
+.field textarea {
+    min-height: 4.2rem;
+    resize: vertical;
+}
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+    border-color: #7da7f2;
+    outline: 2px solid rgb(31 111 235 / 14%);
+}
+.mono {
+    font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace;
+}
+.muted {
+    color: #7b8499;
+}
+.code {
+    max-height: 18rem;
+    margin: 0;
+    padding: 0.75rem;
+    overflow: auto;
+    border: 1px solid #e6e9f1;
+    border-radius: 0.55rem;
+    background: #f7f8fb;
+    color: #2a3245;
+    font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace;
+    font-size: 0.7rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+.note {
+    margin: 0;
+    color: #7b8499;
+    font-size: 0.74rem;
+    line-height: 1.55;
+}
+.banner {
+    padding: 0.6rem 0.75rem;
+    border: 1px solid #cfe0ff;
+    border-radius: 0.55rem;
+    background: #f3f8ff;
+    color: #204b93;
+    font-size: 0.76rem;
+    line-height: 1.5;
+}
+.banner--warn {
+    border-color: #f0d3a6;
+    background: #fffaf0;
+    color: #8a5a00;
+}
+.banner--danger {
+    border-color: #f1c4bf;
+    background: #fff6f5;
+    color: #a32a1e;
+}
+.record-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin: 0.5rem 0 0;
+    padding: 0;
+    list-style: none;
+}
+.record-list li {
+    padding: 0.45rem 0.55rem;
+    border: 1px solid #e6e9f1;
+    border-radius: 0.45rem;
+    background: #fbfcfe;
+    font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace;
+    font-size: 0.7rem;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 980px) {
+    .split {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+</style>
+
+<script client>
+import { currentRouteId, installNavFetchShim, navigateTo, onRouteChange } from "../lib/nav.ts";
+import { call } from "../lib/ipc.ts";
+
+/** Console shell: navigation chrome lives here once, pages own only their content. */
+export default class ConsoleLayout {
+    active: string = currentRouteId();
+    projectLabel = "not connected";
+    navItems = [
+        { id: "overview", href: "/", label: "Overview", path: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" },
+        { id: "certificates", href: "/certificates", label: "Certificates", path: "M6 3h9l4 4v14H6zM15 3v5h4M9 13h7M9 17h5" },
+        { id: "csr", href: "/csr", label: "CSR library", path: "M7 3h10v18H7zM10 8h4M10 12h4M10 16h2" },
+        { id: "api-keys", href: "/api-keys", label: "API keys", path: "M14 7a4 4 0 1 0-3.5 6L9 15H6v3H3v3h5l7-7a4 4 0 0 0 3-2" },
+        { id: "audit", href: "/audit", label: "Audit", path: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" },
+    ];
+    _offRoute: any = null;
+    _onPop: any = null;
+
+    onMount() {
+        if (typeof window === "undefined") return;
+        installNavFetchShim();
+        this.active = currentRouteId();
+        this._offRoute = onRouteChange((id) => {
+            this.active = id;
+        });
+        this._onPop = () => {
+            this.active = currentRouteId();
+        };
+        window.addEventListener("popstate", this._onPop);
+        this.loadProject();
+    }
+
+    onDestroy() {
+        if (typeof this._offRoute === "function") this._offRoute();
+        this._offRoute = null;
+        if (typeof window !== "undefined" && this._onPop) window.removeEventListener("popstate", this._onPop);
+        this._onPop = null;
+    }
+
+    async loadProject() {
+        try {
+            const info = await call("project");
+            this.projectLabel = String(info.projectRoot || "not connected");
+        } catch {
+            this.projectLabel = "not connected";
+        }
+    }
+
+    select(id: string, href: string) {
+        this.active = id;
+        if (currentRouteId() !== id) navigateTo(href);
+    }
+
+    closeWindow() {
+        if (typeof window !== "undefined") window.history.replaceState({}, "", window.location.pathname);
+        const bridge = (globalThis as any).chrome?.webview;
+        if (bridge && typeof bridge.postMessage === "function") bridge.postMessage(JSON.stringify({ type: "close" }));
+    }
+}
+</script>

@@ -1,0 +1,323 @@
+<template>
+    <div class="page">
+        <div class="page-head">
+            <div class="eyebrow">CSR library</div>
+            <h1>Request and key pairs</h1>
+            <p>Each CSR is stored with its private key in the user-level YYDB file under <span class="mono">~/.open-ssl</span>. The request is re-verified on every read, and the stored key must match the request public key.</p>
+        </div>
+
+        <div class="toolbar">
+            <Button type="button" :loading="loading" :disabled="loading" @click="refresh">Refresh library</Button>
+            <span class="pill">{{ requestCountLabel }}</span>
+        </div>
+
+        <Alert v-if="error" tone="danger" roleName="alert" title="Request failed" :description="error" />
+        <Alert v-else-if="status" tone="info" roleName="status" title="Status" :description="status" />
+
+        <div class="card">
+            <h2>Create a CSR</h2>
+            <p class="card-note">Only the common name is required. When every SAN list is empty, the common name becomes the only DNS SAN. DNS names are normalized to lower case and de-duplicated.</p>
+            <div class="form-grid">
+                <label class="field field--wide">
+                    <span>Common name (CN)</span>
+                    <input v-model="commonName" placeholder="example.com" />
+                </label>
+                <label class="field">
+                    <span>Organization (O)</span>
+                    <input v-model="organization" placeholder="Example Inc." />
+                </label>
+                <label class="field">
+                    <span>Organizational unit (OU)</span>
+                    <input v-model="organizationalUnit" placeholder="Platform" />
+                </label>
+                <label class="field">
+                    <span>Country (C)</span>
+                    <input v-model="country" maxlength="2" placeholder="US" />
+                </label>
+                <label class="field">
+                    <span>State (ST)</span>
+                    <input v-model="state" placeholder="California" />
+                </label>
+                <label class="field">
+                    <span>Locality (L)</span>
+                    <input v-model="locality" placeholder="San Francisco" />
+                </label>
+                <label class="field">
+                    <span>Subject email</span>
+                    <input v-model="subjectEmail" placeholder="ops@example.com" />
+                </label>
+                <label class="field">
+                    <span>Key algorithm</span>
+                    <select v-model="keyAlgorithm">
+                        <option value="p256">P-256 (ECDSA-SHA256)</option>
+                        <option value="p384">P-384 (ECDSA-SHA384)</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>keyUsage</span>
+                    <input v-model="keyUsagesText" placeholder="digitalSignature, keyEncipherment" />
+                </label>
+                <label class="field">
+                    <span>extendedKeyUsage</span>
+                    <input v-model="ekuText" placeholder="serverAuth" />
+                </label>
+                <label class="field field--wide">
+                    <span>DNS SANs</span>
+                    <textarea v-model="sansText" placeholder="example.com&#10;www.example.com"></textarea>
+                </label>
+                <label class="field">
+                    <span>IP SANs</span>
+                    <textarea v-model="ipText" placeholder="127.0.0.1&#10;::1"></textarea>
+                </label>
+                <label class="field">
+                    <span>Email SANs</span>
+                    <textarea v-model="emailText" placeholder="ops@example.com"></textarea>
+                </label>
+                <label class="field">
+                    <span>URI SANs</span>
+                    <textarea v-model="uriText" placeholder="https://example.com/"></textarea>
+                </label>
+            </div>
+            <div class="toolbar" style="margin-top: 0.8rem">
+                <Button type="button" :loading="creating" :disabled="creating" @click="create">Create request</Button>
+            </div>
+            <p class="note" style="margin-top: 0.6rem">The private key is stored beside the request in the same YYDB record. It is never displayed or exported here.</p>
+        </div>
+
+        <div class="card">
+            <h2>Requests</h2>
+            <p class="card-note">Select a row to re-verify it and show the PEM body.</p>
+            <p v-if="!items.length" class="note">No CSR yet.</p>
+            <table v-else class="data-table">
+                <thead>
+                    <tr><th>Subject</th><th>SANs</th><th>Key</th><th>Created</th><th>Actions</th></tr>
+                </thead>
+                <tbody>
+                    <tr v-for="item in items" :key="item.id" :class="rowClass(item)">
+                        <td>
+                            <button type="button" class="link-btn" @click="inspect(item)">{{ item.commonName }}</button>
+                            <div class="mono muted">{{ item.id }}</div>
+                        </td>
+                        <td>{{ sansLabel(item) }}</td>
+                        <td class="mono">{{ item.keyAlgorithm }}</td>
+                        <td class="mono">{{ formatDate(item.createdUnix) }}</td>
+                        <td>
+                            <div class="row-actions">
+                                <button type="button" class="link-btn" @click="inspect(item)">Inspect</button>
+                                <button type="button" class="link-btn link-btn--danger" @click="remove(item)">Delete</button>
+                            </div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div v-if="selected" class="card">
+            <div class="toolbar">
+                <div>
+                    <h2>{{ selected.subject }}</h2>
+                    <p class="card-note" style="margin: 0">Fingerprint SHA-256 {{ selected.requestSha256 }}</p>
+                </div>
+                <div style="margin-left: auto" class="row-actions">
+                    <button type="button" class="link-btn" @click="copyPem">Copy PEM</button>
+                    <button type="button" class="link-btn link-btn--danger" @click="remove(selected)">Delete</button>
+                </div>
+            </div>
+            <dl class="facts" style="margin-top: 0.7rem">
+                <dt>Key algorithm</dt>
+                <dd>{{ selected.keyAlgorithm }}</dd>
+                <dt>keyUsage</dt>
+                <dd>{{ usageLabel(selected.keyUsages) }}</dd>
+                <dt>extendedKeyUsage</dt>
+                <dd>{{ usageLabel(selected.extendedKeyUsages) }}</dd>
+                <dt>DNS SANs</dt>
+                <dd>{{ selected.dnsNames.join(", ") }}</dd>
+                <dt>IP SANs</dt>
+                <dd>{{ selected.ipAddresses.join(", ") }}</dd>
+                <dt>Email SANs</dt>
+                <dd>{{ selected.emails.join(", ") }}</dd>
+                <dt>URI SANs</dt>
+                <dd>{{ selected.uris.join(", ") }}</dd>
+                <dt>Storage</dt>
+                <dd class="mono">{{ selected.storage }}</dd>
+                <dt>Private key</dt>
+                <dd>{{ keyStoredLabel(selected) }}</dd>
+            </dl>
+            <pre class="code" style="margin-top: 0.7rem">{{ selected.requestPem }}</pre>
+        </div>
+    </div>
+</template>
+
+<script client>
+import { call } from "../lib/ipc.ts";
+import { announceRoute } from "../lib/nav.ts";
+
+export default class CsrPage {
+    loading = false;
+    creating = false;
+    error = "";
+    status = "";
+    items: any[] = [];
+    selected: any = null;
+    commonName = "";
+    organization = "";
+    organizationalUnit = "";
+    country = "";
+    state = "";
+    locality = "";
+    subjectEmail = "";
+    keyAlgorithm = "p256";
+    keyUsagesText = "digitalSignature, keyEncipherment";
+    ekuText = "serverAuth";
+    sansText = "";
+    ipText = "";
+    emailText = "";
+    uriText = "";
+
+    onMount() {
+        announceRoute("csr");
+        this.refresh();
+    }
+
+    async refresh() {
+        this.loading = true;
+        this.error = "";
+        try {
+            const items = await call("csr.list");
+            this.items = Array.isArray(items) ? items : [];
+            if (this.selected) {
+                const still = this.items.find((item) => item.id === this.selected.id);
+                if (!still) this.selected = null;
+            }
+            this.status = "CSR library reloaded.";
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.loading = false;
+        }
+    }
+
+    parseList(text: string): string[] {
+        return String(text || "")
+            .split(/[\s,]+/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+    }
+
+    parseSans(): string[] {
+        return this.parseList(this.sansText);
+    }
+
+    async create() {
+        this.error = "";
+        this.status = "";
+        if (!this.commonName.trim()) {
+            this.error = "common name is required";
+            return;
+        }
+        try {
+            this.creating = true;
+            const detail = await call("csr.create", {
+                commonName: this.commonName.trim(),
+                organization: this.organization.trim(),
+                organizationalUnit: this.organizationalUnit.trim(),
+                country: this.country.trim(),
+                state: this.state.trim(),
+                locality: this.locality.trim(),
+                emailAddress: this.subjectEmail.trim(),
+                dnsNames: this.parseSans(),
+                ipAddresses: this.parseList(this.ipText),
+                emails: this.parseList(this.emailText),
+                uris: this.parseList(this.uriText),
+                keyAlgorithm: this.keyAlgorithm,
+                keyUsages: this.parseList(this.keyUsagesText),
+                extendedKeyUsages: this.parseList(this.ekuText),
+            });
+            this.selected = detail;
+            this.commonName = "";
+            this.organization = "";
+            this.organizationalUnit = "";
+            this.country = "";
+            this.state = "";
+            this.locality = "";
+            this.subjectEmail = "";
+            this.sansText = "";
+            this.ipText = "";
+            this.emailText = "";
+            this.uriText = "";
+            await this.refresh();
+            this.status = `Created CSR ${detail.id}.`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        } finally {
+            this.creating = false;
+        }
+    }
+
+    async inspect(item: any) {
+        this.error = "";
+        try {
+            this.selected = await call("csr.inspect", { id: item.id });
+            this.status = `Verified CSR ${item.id}.`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        }
+    }
+
+    async remove(item: any) {
+        if (!item || !item.id) return;
+        const label = item.commonName || item.id;
+        if (typeof window !== "undefined" && !window.confirm(`Delete the CSR and private key for ${label}?`)) return;
+        this.error = "";
+        try {
+            await call("csr.delete", { id: item.id });
+            if (this.selected && this.selected.id === item.id) this.selected = null;
+            await this.refresh();
+            this.status = `Deleted CSR ${item.id}.`;
+        } catch (error) {
+            this.error = error instanceof Error ? error.message : String(error);
+        }
+    }
+
+    async copyPem() {
+        if (!this.selected) return;
+        try {
+            await navigator.clipboard.writeText(this.selected.requestPem);
+            this.status = "CSR PEM copied to the clipboard.";
+        } catch {
+            this.error = "clipboard access is unavailable; select the PEM text manually.";
+        }
+    }
+
+    formatDate(unix: number) {
+        if (!unix) return "—";
+        return new Date(unix * 1000).toISOString().replace(".000Z", "Z");
+    }
+
+    get requestCountLabel() {
+        return `${this.items.length} request${this.items.length === 1 ? "" : "s"}`;
+    }
+
+    rowClass(item: any) {
+        return this.selected && this.selected.id === item.id ? "is-selected" : "";
+    }
+
+    usageLabel(values: string[]) {
+        const list = Array.isArray(values) ? values : [];
+        return list.length ? list.join(", ") : "(none)";
+    }
+
+    keyStoredLabel(item: any) {
+        return item && item.keyStored ? "stored with the request" : "not stored";
+    }
+
+    sansLabel(item: any) {
+        const groups = [];
+        if (item && Array.isArray(item.dnsNames)) groups.push(...item.dnsNames);
+        if (item && Array.isArray(item.ipAddresses)) groups.push(...item.ipAddresses);
+        if (item && Array.isArray(item.emails)) groups.push(...item.emails);
+        if (item && Array.isArray(item.uris)) groups.push(...item.uris);
+        return groups.length ? groups.join(", ") : "—";
+    }
+}
+</script>
