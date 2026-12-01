@@ -11,29 +11,35 @@
 //! command resolves to `not_implemented` with a stable code.
 
 #![deny(missing_docs)]
+// `wae::Error` carries structured host context; boxing every N-API result
+// would only move the allocation to the boundary.
+#![allow(clippy::result_large_err)]
 
 use std::{cell::RefCell, env, path::PathBuf, time::Duration};
 
 use boost_net::http::Url;
 use open_ssl_core::{
-    CapabilityState, Error as CoreError, ErrorCode,
+    CapabilityState, Error as CoreError, ErrorKind,
     audit::capability_ids,
     config::{IssueConfig, ResolvedTarget},
+    csrs::{self, CsrOptions},
+    delivery::Delivery,
     dns::{
         MANUAL_PROVIDER,
         cloudflare::{Cloudflare, DEFAULT_API_BASE, PROVIDER_ID as CLOUDFLARE_PROVIDER, Zone},
-        credentials::{ProjectRoot, ProjectSecrets},
+        credentials::{self, ApiKeySummary, ProjectRoot, delete_global_api_key_with, global_api_keys_with, set_global_api_key_with},
     },
     flow::{self, FlowOptions, FlowOutcome},
     platform::{CapabilityItem, capabilities as core_capabilities, platform as core_platform},
-    state::{DirectoryKind, IssuePlan, plan_issue},
+    state::{DirectoryKind, IssuePlan, plan_issue, plan_issue_scoped},
+    store::{Store, default_db_path},
     tls::HttpsTransport,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use wae::{
     CallContext, Error, JsValue, Result, function, optional_string_prop, register_module,
-    webview::{IpcHandler, IpcOutcome, OpenOptions, WebViewError, open},
+    webview::{IpcHandler, IpcOutcome, IpcSink, OpenOptions, WebViewError, open},
 };
 
 mod audit;
@@ -48,33 +54,328 @@ thread_local! {
     static GUI: RefCell<Option<wae::webview::WebViewHost>> = const { RefCell::new(None) };
 }
 
-struct HostIpc;
+/// GUI host IPC bound to one project root.
+struct HostIpc {
+    project: ProjectRoot,
+    /// Test hook: use this directory for the user-level YYDB file instead of
+    /// `~/.open-ssl`. `None` means the real user store.
+    data_dir: Option<PathBuf>,
+    /// GUI is launched globally and ignores the project `.secrets` override;
+    /// it resolves provider tokens from the user-level YYDB only.
+    include_project_secrets: bool,
+}
 
 impl IpcHandler for HostIpc {
-    fn on_ipc(&mut self, message: &str) -> IpcOutcome {
+    fn on_ipc(&mut self, message: &str, _sink: &IpcSink) -> IpcOutcome {
         let Ok(request) = serde_json::from_str::<Value>(message)
         else {
             return IpcOutcome::ReplyToPage(r#"{"ok":false,"error":"invalid json"}"#.to_string());
         };
-        let kind = request.get("type").and_then(Value::as_str).unwrap_or_default();
-        match kind {
-            "close" => IpcOutcome::CloseWindow,
-            "capabilities" => match audit::run(capability_ids::CAPABILITIES, Mode::Execute, Value::Null, || {
-                Ok((capability_report(), Summary::new(1, "capabilities")))
-            }) {
-                Ok(report) => IpcOutcome::ReplyToPage(reply(json!({ "ok": true, "data": report }))),
-                Err(error) => IpcOutcome::ReplyToPage(reply(json!({ "ok": false, "error": error_payload(&error) }))),
-            },
-            other => IpcOutcome::ReplyToPage(reply(json!({ "ok": false, "error": format!("unknown message: {other}") }))),
-        }
+        let rid = request.get("rid").and_then(Value::as_str).map(str::to_owned);
+        stamp_rid(dispatch(&self.project, self.data_dir.as_deref(), self.include_project_secrets, &request), rid.as_deref())
     }
+}
+
+/// Echo the caller's request id so concurrent page requests correlate to their own reply.
+fn stamp_rid(outcome: IpcOutcome, rid: Option<&str>) -> IpcOutcome {
+    let Some(rid) = rid
+    else {
+        return outcome;
+    };
+    match outcome {
+        IpcOutcome::ReplyToPage(text) => {
+            if let Ok(mut value) = serde_json::from_str::<Value>(&text)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("rid".to_owned(), Value::String(rid.to_owned()));
+                return IpcOutcome::ReplyToPage(reply(value));
+            }
+            IpcOutcome::ReplyToPage(text)
+        }
+        other => other,
+    }
+}
+
+fn ok_reply(kind: &str, value: Value) -> IpcOutcome {
+    IpcOutcome::ReplyToPage(reply(json!({ "ok": true, "type": kind, "data": value })))
+}
+
+fn err_reply(kind: &str, error: &CoreError) -> IpcOutcome {
+    IpcOutcome::ReplyToPage(reply(json!({ "ok": false, "type": kind, "error": error_payload(error) })))
+}
+
+/// Run one IPC operation under the audit boundary and shape the page reply.
+fn audited(
+    kind: &str,
+    capability: &str,
+    mode: Mode,
+    params: Value,
+    body: impl FnOnce() -> open_ssl_core::Result<(Value, Summary)>,
+) -> IpcOutcome {
+    match audit::run(capability, mode, params, body) {
+        Ok(value) => ok_reply(kind, value),
+        Err(error) => err_reply(kind, &error),
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> open_ssl_core::Result<Value> {
+    serde_json::to_value(value).map_err(|error| CoreError::new(ErrorKind::Internal { detail: format!("serialize failed: {error}") }))
+}
+
+/// Dispatch one parsed page request.
+fn dispatch(project: &ProjectRoot, data_dir: Option<&std::path::Path>, include_project_secrets: bool, request: &Value) -> IpcOutcome {
+    let store = || match data_dir {
+        Some(directory) => Store::open(directory.join("open-ssl.yydb")),
+        None => Store::open_default(),
+    };
+    let kind = request.get("type").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "close" => IpcOutcome::CloseWindow,
+        "capabilities" => audited(kind, capability_ids::CAPABILITIES, Mode::DryRun, Value::Null, || {
+            let report = capability_report();
+            Ok((to_json(&report)?, Summary::new(report.items.len() as u64, "capabilities")))
+        }),
+        "project" => audited(kind, capability_ids::PROJECT_INFO, Mode::DryRun, Value::Null, || {
+            let store = store().ok();
+            let info = project_info(project, store.as_ref())?;
+            Ok((to_json(&info)?, Summary::new(1, "project summary")))
+        }),
+        "certificate.list" => audited(kind, capability_ids::CERTIFICATE_LIST, Mode::DryRun, Value::Null, || {
+            let delivery = Delivery::new(project);
+            let items = delivery.summaries()?;
+            let current = delivery.current()?.map(|generation| generation.id);
+            Ok((json!({ "items": items, "current": current }), Summary::new(items.len() as u64, "certificate generations")))
+        }),
+        "csr.list" => match store() {
+            Ok(store) => audited(kind, capability_ids::CSR_LIST, Mode::DryRun, Value::Null, || {
+                let items = csrs::list(&store)?;
+                Ok((to_json(&items)?, Summary::new(items.len() as u64, "certificate signing requests")))
+            }),
+            Err(error) => err_reply(kind, &error),
+        },
+        "csr.create" => match csr_options_from_json(request) {
+            Ok(options) => match store() {
+                Ok(store) => {
+                    let params = json!({
+                        "commonName": &options.common_name,
+                        "sans": options.dns_names.len() + options.ip_addresses.len() + options.emails.len() + options.uris.len(),
+                        "keyAlgorithm": options.key_algorithm.clone().unwrap_or_else(|| "p256".to_owned()),
+                    });
+                    audited(kind, capability_ids::CSR_CREATE, Mode::Execute, params, || {
+                        let detail = csrs::create(&store, &options)?;
+                        Ok((to_json(&detail)?, Summary::new(1, format!("CSR {}", detail.record.id))))
+                    })
+                }
+                Err(error) => err_reply(kind, &error),
+            },
+            Err(error) => err_reply(kind, &error),
+        },
+        "csr.inspect" => match (request_string(request, "id"), store()) {
+            (Ok(id), Ok(store)) => audited(kind, capability_ids::CSR_INSPECT, Mode::DryRun, json!({ "id": &id }), || {
+                let detail = csrs::inspect(&store, &id)?;
+                Ok((to_json(&detail)?, Summary::new(1, format!("CSR {id}"))))
+            }),
+            (Err(error), _) | (_, Err(error)) => err_reply(kind, &error),
+        },
+        "csr.delete" => match (request_string(request, "id"), store()) {
+            (Ok(id), Ok(store)) => audited(kind, capability_ids::CSR_DELETE, Mode::Execute, json!({ "id": &id }), || {
+                let record = csrs::delete(&store, &id)?;
+                Ok((json!({ "ok": true, "deleted": record.id }), Summary::new(1, format!("delete CSR {id}"))))
+            }),
+            (Err(error), _) | (_, Err(error)) => err_reply(kind, &error),
+        },
+        "apiKey.list" => match store() {
+            Ok(store) => audited(kind, capability_ids::API_KEY_LIST, Mode::DryRun, Value::Null, || {
+                let items = global_api_keys_with(&store)?;
+                Ok((to_json(&items)?, Summary::new(items.len() as u64, "provider API keys")))
+            }),
+            Err(error) => err_reply(kind, &error),
+        },
+        "apiKey.set" => match (request_string(request, "provider"), request_string(request, "token"), store()) {
+            (Ok(provider), Ok(token), Ok(store)) => {
+                let params = json!({ "provider": &provider });
+                audited(kind, capability_ids::API_KEY_SET, Mode::Execute, params, || {
+                    let summary = set_global_api_key_with(&store, &provider, &token)?;
+                    Ok((to_json(&summary)?, Summary::new(1, format!("set API key for {provider}"))))
+                })
+            }
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => err_reply(kind, &error),
+        },
+        "apiKey.delete" => match (request_string(request, "provider"), store()) {
+            (Ok(provider), Ok(store)) => {
+                let params = json!({ "provider": &provider });
+                audited(kind, capability_ids::API_KEY_DELETE, Mode::Execute, params, || {
+                    delete_global_api_key_with(&store, &provider)?;
+                    Ok((json!({ "ok": true, "provider": provider }), Summary::new(1, format!("delete API key for {provider}"))))
+                })
+            }
+            (Err(error), _) | (_, Err(error)) => err_reply(kind, &error),
+        },
+        "audit.query" => {
+            let filter = query_from_json(request);
+            let params = json!({ "capability": &filter.capability, "limit": filter.limit });
+            audited(kind, capability_ids::AUDIT_QUERY, Mode::DryRun, params, || {
+                let entries = audit::query(&filter).map_err(|error| CoreError::new(ErrorKind::Internal { detail: error.to_string() }))?;
+                Ok((json!({ "items": entries }), Summary::new(entries.len() as u64, "audit query")))
+            })
+        }
+        "acme.plan" => match issue_arguments_from_json(project, request) {
+            Ok(arguments) => match resolve_target(&arguments) {
+                Ok((resolved, target)) => {
+                    let params = issue_params(&target, &arguments.identifiers, None);
+                    audited(kind, capability_ids::ACME_PLAN, Mode::DryRun, params, || {
+                        let plan =
+                            plan_issue_scoped(&resolved, target.kind, &target.dns_provider, &arguments.identifiers, include_project_secrets)?;
+                        Ok((to_json(&plan)?, Summary::new(arguments.identifiers.len() as u64, plan_summary(&target, &arguments.identifiers))))
+                    })
+                }
+                Err(error) => err_reply(kind, &error),
+            },
+            Err(error) => err_reply(kind, &error),
+        },
+        "acme.issue" => match issue_arguments_from_json(project, request) {
+            Ok(arguments) => match resolve_target(&arguments) {
+                Ok((resolved, target)) => {
+                    let dry_run = request.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+                    let mode = if dry_run { Mode::DryRun } else { Mode::Execute };
+                    let params = issue_params(&target, &arguments.identifiers, Some(dry_run));
+                    let outcome = audited(kind, capability_ids::ACME_ISSUE, mode, params, || {
+                        let outcome = issue_with(&resolved, &arguments, &target, dry_run, include_project_secrets)?;
+                        let summary =
+                            Summary::new(arguments.identifiers.len() as u64, issue_summary(&target, &arguments.identifiers, &outcome));
+                        Ok((to_json(&outcome)?, summary))
+                    });
+                    open_ssl_core::perf::maybe_report_stderr();
+                    outcome
+                }
+                Err(error) => err_reply(kind, &error),
+            },
+            Err(error) => err_reply(kind, &error),
+        },
+        other => IpcOutcome::ReplyToPage(reply(json!({ "ok": false, "type": other, "error": format!("unknown message: {other}") }))),
+    }
+}
+
+/// Project summary shown on the GUI overview page.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectInfo {
+    project_root: String,
+    config_file: String,
+    config_present: bool,
+    kind: &'static str,
+    dns_provider: String,
+    zone_id: Option<String>,
+    zone_name: Option<String>,
+    contact: Vec<String>,
+    secrets_file: String,
+    secrets_present: bool,
+    data_dir: String,
+    db_path: String,
+    db_present: bool,
+    csr_count: usize,
+    api_key_count: usize,
+    certificate_count: usize,
+    current_generation: Option<String>,
+}
+
+fn project_info(project: &ProjectRoot, store: Option<&Store>) -> open_ssl_core::Result<ProjectInfo> {
+    let config = IssueConfig::load(project)?;
+    let kind = config.as_ref().and_then(|entry| entry.kind).unwrap_or(DirectoryKind::Staging);
+    let dns_provider = config.as_ref().and_then(|entry| entry.dns_provider.clone()).unwrap_or_else(|| MANUAL_PROVIDER.to_owned());
+    let (zone_id, zone_name, contact) = match &config {
+        Some(entry) => (
+            entry.zone.as_ref().and_then(|zone| zone.id.clone()),
+            entry.zone.as_ref().and_then(|zone| zone.name.clone()),
+            entry.contact.clone(),
+        ),
+        None => (None, None, Vec::new()),
+    };
+    let delivery = Delivery::new(project);
+    let db_path = store.map(|store| store.path().to_path_buf()).or_else(|| default_db_path().ok());
+    Ok(ProjectInfo {
+        project_root: project.as_path().display().to_string(),
+        config_file: IssueConfig::file(project).display().to_string(),
+        config_present: IssueConfig::file(project).is_file(),
+        kind: kind.as_str(),
+        dns_provider,
+        zone_id,
+        zone_name,
+        contact,
+        secrets_file: project.secrets_file().display().to_string(),
+        secrets_present: project.secrets_file().is_file(),
+        data_dir: db_path.as_ref().and_then(|path| path.parent()).map(|path| path.display().to_string()).unwrap_or_default(),
+        db_path: db_path.as_ref().map(|path| path.display().to_string()).unwrap_or_default(),
+        db_present: db_path.as_ref().is_some_and(|path| path.is_file()),
+        csr_count: store.map(|store| csrs::list(store).map(|items| items.len())).transpose()?.unwrap_or(0),
+        api_key_count: store.map(|store| global_api_keys_with(store).map(|items| items.len())).transpose()?.unwrap_or(0),
+        certificate_count: delivery.generations()?.len(),
+        current_generation: delivery.current()?.map(|generation| generation.id),
+    })
+}
+
+fn csr_options_from_json(request: &Value) -> open_ssl_core::Result<CsrOptions> {
+    serde_json::from_value(request.clone()).map_err(|error| invalid_argument(format!("CSR options are invalid: {error}")))
+}
+
+fn request_string(request: &Value, name: &str) -> open_ssl_core::Result<String> {
+    request
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_argument(format!("`{name}` is required")))
+}
+
+fn request_string_array(request: &Value, name: &str) -> open_ssl_core::Result<Vec<String>> {
+    match request.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| invalid_argument(format!("`{name}` must be an array of strings"))))
+            .collect(),
+        Some(_) => Err(invalid_argument(format!("`{name}` must be an array of strings"))),
+    }
+}
+
+fn query_from_json(request: &Value) -> wae::audit::Query {
+    wae::audit::Query {
+        actor_kind: request.get("kind").and_then(Value::as_str).map(|value| actor_kind(Some(value))),
+        actor_id: request.get("id").and_then(Value::as_str).map(str::to_owned),
+        capability: request.get("capability").and_then(Value::as_str).map(str::to_owned),
+        from_ms: request.get("fromMs").and_then(Value::as_i64).map(|value| value.max(0) as u64),
+        to_ms: request.get("toMs").and_then(Value::as_i64).map(|value| value.max(0) as u64),
+        limit: request.get("limit").and_then(Value::as_i64).map(|value| value.max(0) as usize),
+    }
+}
+
+fn issue_arguments_from_json(project: &ProjectRoot, request: &Value) -> open_ssl_core::Result<IssueArguments> {
+    let identifiers = request_string_array(request, "identifiers")?;
+    if identifiers.is_empty() {
+        return Err(invalid_argument("`identifiers` must not be empty"));
+    }
+    let kind = match request.get("kind").and_then(Value::as_str) {
+        Some(value) => Some(directory_kind(value)?),
+        None => None,
+    };
+    Ok(IssueArguments {
+        project_root: Some(project.as_path().to_path_buf()),
+        kind,
+        dns_provider: request.get("dnsProvider").and_then(Value::as_str).map(str::to_owned),
+        identifiers,
+        dns_zone_id: request.get("dnsZoneId").and_then(Value::as_str).map(str::to_owned),
+        dns_zone_name: request.get("dnsZoneName").and_then(Value::as_str).map(str::to_owned),
+        contact: request_string_array(request, "contact")?,
+        action: request.get("action").and_then(Value::as_str).map(str::to_owned),
+    })
 }
 
 fn reply(value: Value) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.to_string())
 }
 
-/// The structured error shape shared by the native boundary and the CLI.
+/// The structured error shape used by page IPC replies and the CLI.
 fn error_payload(error: &CoreError) -> Value {
     let platform = core_platform();
     json!({
@@ -85,14 +386,22 @@ fn error_payload(error: &CoreError) -> Value {
     })
 }
 
+/// Project one core failure into the structured native error contract.
+///
+/// The JS boundary reads `error.code` and `error.detail`; the human message is
+/// carried by the exception text and may change without breaking machine
+/// branches. The message never contains a serialized payload.
 fn core_error(error: CoreError) -> Error {
-    let text = match serde_json::to_string(&error_payload(&error)) {
-        Ok(json) => format!("wae.error:{json}"),
-        Err(_) => "wae.error:{\"code\":\"internal_error\",\"message\":\"error payload serialization failed\"}".to_string(),
-    };
+    let code = error.code().as_str();
+    let platform = core_platform();
+    let detail = json!({
+        "capability": error.capability(),
+        "platform": format!("{}-{}", platform.os, platform.arch),
+    });
+    let native = Error::new(error.message()).code(code).detail(detail);
     // Capability errors are refusals, so the audit record uses `rejected` with the
     // capability state code instead of a generic execution failure.
-    if audit::is_refusal(error.code()) { Error::new(text).refused(error.code().as_str()) } else { Error::new(text) }
+    if audit::is_refusal(error.code()) { native.refused(code) } else { native }
 }
 
 /// Upstream host failure codes that mean a required GUI dependency is missing.
@@ -100,15 +409,16 @@ const GUI_DEPENDENCY_CODES: &[&str] = &["webview2_runtime_missing", "webkit_depe
 
 fn webview_error(error: WebViewError) -> CoreError {
     match &error {
-        WebViewError::Unsupported { capability, .. } => CoreError::unavailable(
-            CapabilityState::UnsupportedPlatform,
-            capability_ids::GUI,
-            format!("upstream webview capability {capability:?} is unavailable on this target"),
-        ),
-        WebViewError::Host(failure) if GUI_DEPENDENCY_CODES.contains(&failure.code) => {
-            CoreError::unavailable(CapabilityState::DependencyBlocked, capability_ids::GUI, error.to_string())
-        }
-        _ => CoreError::new(ErrorCode::Internal, error.to_string()),
+        WebViewError::Unsupported { capability, .. } => CoreError::new(ErrorKind::UnsupportedPlatform {
+            capability: Some(capability_ids::GUI.to_owned()),
+            detail: format!("upstream webview capability {capability:?} is unavailable on this target"),
+        }),
+        WebViewError::Host(failure) if GUI_DEPENDENCY_CODES.contains(&failure.code) => CoreError::new(ErrorKind::DependencyBlocked {
+            dependency: error.to_string(),
+            capability: Some(capability_ids::GUI.to_owned()),
+            detail: error.to_string(),
+        }),
+        _ => CoreError::new(ErrorKind::Internal { detail: error.to_string() }),
     }
 }
 
@@ -140,12 +450,21 @@ fn invoke_error(capability: &str) -> CoreError {
     let report = core_capabilities();
     let Some(item) = report.get(capability)
     else {
-        return CoreError::new(ErrorCode::InvalidArgument, format!("unknown capability `{capability}`"));
+        return CoreError::new(ErrorKind::InvalidArgument { detail: format!("unknown capability `{capability}`") });
     };
     if item.is_available() {
-        return CoreError::new(ErrorCode::InvalidArgument, format!("`{capability}` has a dedicated export, use it instead of `invoke`"));
+        return CoreError::new(ErrorKind::InvalidArgument {
+            detail: format!("`{capability}` has a dedicated export, use it instead of `invoke`"),
+        });
     }
-    CoreError::unavailable(item.state.unwrap_or(CapabilityState::NotImplemented), item.id, item.reason)
+    let capability = Some(item.id.to_owned());
+    match item.state.unwrap_or(CapabilityState::NotImplemented) {
+        CapabilityState::UnsupportedPlatform => CoreError::new(ErrorKind::UnsupportedPlatform { capability, detail: item.reason.to_owned() }),
+        CapabilityState::NotImplemented => CoreError::new(ErrorKind::NotImplemented { capability, detail: item.reason.to_owned() }),
+        CapabilityState::DependencyBlocked => {
+            CoreError::new(ErrorKind::DependencyBlocked { dependency: item.id.to_owned(), capability, detail: item.reason.to_owned() })
+        }
+    }
 }
 
 fn json_to_js(env: wae::Env, value: Value) -> Result<JsValue> {
@@ -282,11 +601,18 @@ fn open_gui(ctx: CallContext) -> Result<JsValue> {
     let arg = object_arg(&ctx)?;
     let content_dir = resolve_gui_dir(arg.and_then(|obj| optional_string_prop(obj, "contentDir").ok().flatten()))?;
     let title = arg.and_then(|obj| optional_string_prop(obj, "title").ok().flatten()).unwrap_or_else(|| APP_TITLE.to_string());
-    let params = json!({ "contentDir": &content_dir, "title": &title });
+    let requested_project = arg.and_then(|obj| optional_string_prop(obj, "projectRoot").ok().flatten());
+    let project = match requested_project.as_deref().map(str::trim) {
+        Some(path) if !path.is_empty() => ProjectRoot::new(path),
+        _ => ProjectRoot::from_current_dir(),
+    }
+    .map_err(core_error)?;
+    let project_root = project.as_path().display().to_string();
+    let params = json!({ "contentDir": &content_dir, "title": &title, "projectRoot": &project_root });
 
     let result = audit::run(capability_ids::GUI, Mode::Execute, params, || {
         let options = OpenOptions::from_content_dir(&content_dir, &title);
-        let host = open(options, Box::new(HostIpc)).map_err(webview_error)?;
+        let host = open(options, Box::new(HostIpc { project, data_dir: None, include_project_secrets: false })).map_err(webview_error)?;
         let backend = host.backend_name().to_string();
         GUI.with(|slot| {
             *slot.borrow_mut() = Some(host);
@@ -297,6 +623,7 @@ fn open_gui(ctx: CallContext) -> Result<JsValue> {
         Ok(backend) => {
             let object = ctx.env().object()?;
             object.set_named("backend", ctx.env().string(&backend)?)?;
+            object.set_named("projectRoot", ctx.env().string(&project_root)?)?;
             Ok(object)
         }
         Err(error) => Err(core_error(error)),
@@ -350,6 +677,36 @@ fn is_gui_open(ctx: CallContext) -> Result<JsValue> {
     }
 }
 
+/// Serve the loopback harness channel over the GUI window that is already open.
+///
+/// `wae-harness run` starts the app with `WAE_HARNESS_PORT` / `WAE_HARNESS_TOKEN`;
+/// this entry drives the real window instead of opening a second copy. Without
+/// the environment variable it returns `false` immediately, so the ordinary
+/// `pumpEvents` loop keeps owning the window.
+#[function(js_name = "serveHarness")]
+fn serve_harness(ctx: CallContext) -> Result<JsValue> {
+    let result = audit::run(capability_ids::GUI, Mode::Execute, Value::Null, || {
+        let host = GUI.with(|slot| slot.borrow_mut().take());
+        let Some(host) = host
+        else {
+            return Err(CoreError::new(ErrorKind::Internal { detail: "gui is not open".to_owned() }));
+        };
+        let mut harness = wae::harness::PlatformHarness::from_host(host);
+        let served = wae::harness::serve_from_env(&mut harness);
+        GUI.with(|slot| {
+            *slot.borrow_mut() = Some(harness.into_host());
+        });
+        match served {
+            Ok(served) => Ok((served, Summary::new(1, "gui harness served"))),
+            Err(error) => Err(CoreError::new(ErrorKind::Internal { detail: format!("harness channel failed: {error}") })),
+        }
+    });
+    match result {
+        Ok(served) => ctx.env().boolean(served),
+        Err(error) => Err(core_error(error)),
+    }
+}
+
 #[function(js_name = "configureAudit")]
 fn configure_audit(ctx: CallContext) -> Result<JsValue> {
     let arg = object_arg(&ctx)?;
@@ -371,7 +728,7 @@ fn audit_query(ctx: CallContext) -> Result<JsValue> {
     let filter = query_from_arg(ctx.args().first().copied())?;
     let params = json!({ "capability": filter.capability, "limit": filter.limit });
     let result = audit::run(capability_ids::AUDIT_QUERY, Mode::DryRun, params, || {
-        let entries = audit::query(&filter).map_err(|error| CoreError::new(ErrorCode::Internal, error.to_string()))?;
+        let entries = audit::query(&filter).map_err(|error| CoreError::new(ErrorKind::Internal { detail: error.to_string() }))?;
         let summary = Summary::new(entries.len() as u64, "audit query");
         Ok((entries, summary))
     });
@@ -479,7 +836,7 @@ pub fn run_acme_plan(arguments: &IssueArguments) -> open_ssl_core::Result<IssueP
 /// the CLI boundary instead of a silent `blocked` result.
 pub fn run_acme_issue(arguments: &IssueArguments, dry_run: bool) -> open_ssl_core::Result<IssueOutcome> {
     let (project, target) = resolve_target(arguments)?;
-    issue_with(&project, arguments, &target, dry_run)
+    issue_with(&project, arguments, &target, dry_run, true)
 }
 
 fn issue_with(
@@ -487,9 +844,10 @@ fn issue_with(
     arguments: &IssueArguments,
     target: &ResolvedTarget,
     dry_run: bool,
+    include_project_secrets: bool,
 ) -> open_ssl_core::Result<IssueOutcome> {
     if dry_run {
-        let plan = plan_issue(project, target.kind, &target.dns_provider, &arguments.identifiers)?;
+        let plan = plan_issue_scoped(project, target.kind, &target.dns_provider, &arguments.identifiers, include_project_secrets)?;
         return Ok(IssueOutcome { dry_run: true, plan: Some(plan), report: None, action_required: None });
     }
     let options = FlowOptions {
@@ -505,10 +863,9 @@ fn issue_with(
     let outcome = match target.dns_provider.as_str() {
         CLOUDFLARE_PROVIDER => {
             let zone = resolve_zone(target)?;
-            let secrets = ProjectSecrets::load(project)?;
-            let token = secrets.dns_token(CLOUDFLARE_PROVIDER)?;
+            let token = credentials::resolve_dns_token_scoped(project, CLOUDFLARE_PROVIDER, include_project_secrets)?;
             let api_base = Url::parse(DEFAULT_API_BASE)
-                .map_err(|error| CoreError::new(ErrorCode::Internal, format!("Cloudflare API base is invalid: {error}")))?;
+                .map_err(|error| CoreError::new(ErrorKind::Internal { detail: format!("Cloudflare API base is invalid: {error}") }))?;
             let mut dns = Cloudflare::with_zone(transport.clone(), api_base, token, zone);
             // API providers place records themselves; there is no waiting stage,
             // so an action id can never apply to them.
@@ -554,11 +911,11 @@ fn resolve_project(arguments: &IssueArguments) -> open_ssl_core::Result<ProjectR
 }
 
 fn invalid_argument(message: impl Into<String>) -> CoreError {
-    CoreError::new(ErrorCode::InvalidArgument, message)
+    CoreError::new(ErrorKind::InvalidArgument { detail: message.into() })
 }
 
 fn napi_error(error: Error) -> CoreError {
-    CoreError::new(ErrorCode::Internal, error.to_string())
+    CoreError::new(ErrorKind::Internal { detail: error.to_string() })
 }
 
 fn issue_object(arg: Option<JsValue>, capability: &str) -> std::result::Result<JsValue, CoreError> {
@@ -721,13 +1078,169 @@ fn acme_issue(ctx: CallContext) -> Result<JsValue> {
     let mode = if dry_run { Mode::DryRun } else { Mode::Execute };
     let params = issue_params(&target, &arguments.identifiers, Some(dry_run));
     let outcome = audit::run(capability_ids::ACME_ISSUE, mode, params, || {
-        let outcome = issue_with(&project, &arguments, &target, dry_run)?;
+        let outcome = issue_with(&project, &arguments, &target, dry_run, true)?;
         let summary = Summary::new(arguments.identifiers.len() as u64, issue_summary(&target, &arguments.identifiers, &outcome));
         Ok((outcome, summary))
     });
     open_ssl_core::perf::maybe_report_stderr();
     let outcome = outcome.map_err(core_error)?;
     value_to_js(&ctx, &outcome)
+}
+
+/// Resolve the project root from an optional options object.
+fn project_from(object: Option<JsValue>) -> std::result::Result<ProjectRoot, CoreError> {
+    let path = match object {
+        Some(object) => optional_project_root(object)?,
+        None => None,
+    };
+    match path {
+        Some(path) => ProjectRoot::new(path),
+        None => ProjectRoot::from_current_dir(),
+    }
+}
+
+fn required_object(ctx: &CallContext, capability: &str) -> std::result::Result<JsValue, CoreError> {
+    let object = object_arg(ctx).map_err(napi_error)?;
+    issue_object(object, capability)
+}
+
+#[function(js_name = "csrCreate")]
+fn csr_create(ctx: CallContext) -> Result<JsValue> {
+    let object = required_object(&ctx, "csrCreate").map_err(core_error)?;
+    let options = csr_options(object).map_err(core_error)?;
+    let params = json!({
+        "commonName": &options.common_name,
+        "sans": options.dns_names.len() + options.ip_addresses.len() + options.emails.len() + options.uris.len(),
+        "keyAlgorithm": options.key_algorithm.clone().unwrap_or_else(|| "p256".to_owned()),
+    });
+    let detail = audit::run(capability_ids::CSR_CREATE, Mode::Execute, params, || {
+        let store = Store::open_default()?;
+        let detail = csrs::create(&store, &options)?;
+        Ok((detail, Summary::new(1, format!("CSR {}", options.common_name))))
+    });
+    let detail = detail.map_err(core_error)?;
+    value_to_js(&ctx, &detail)
+}
+
+/// Decode the rich CSR form from the N-API object.
+fn csr_options(object: JsValue) -> std::result::Result<CsrOptions, CoreError> {
+    Ok(CsrOptions {
+        common_name: required_string(object, "commonName")?,
+        organization: optional_string_prop(object, "organization").map_err(napi_error)?,
+        organizational_unit: optional_string_prop(object, "organizationalUnit").map_err(napi_error)?,
+        country: optional_string_prop(object, "country").map_err(napi_error)?,
+        state: optional_string_prop(object, "state").map_err(napi_error)?,
+        locality: optional_string_prop(object, "locality").map_err(napi_error)?,
+        email_address: optional_string_prop(object, "emailAddress").map_err(napi_error)?,
+        dns_names: optional_string_array(object, "dnsNames")?,
+        ip_addresses: optional_string_array(object, "ipAddresses")?,
+        emails: optional_string_array(object, "emails")?,
+        uris: optional_string_array(object, "uris")?,
+        key_algorithm: optional_string_prop(object, "keyAlgorithm").map_err(napi_error)?,
+        key_usages: optional_string_list(object, "keyUsages")?,
+        extended_key_usages: optional_string_list(object, "extendedKeyUsages")?,
+    })
+}
+
+/// `name` may be omitted; a present value must be an array of strings.
+fn optional_string_list(object: JsValue, name: &str) -> std::result::Result<Option<Vec<String>>, CoreError> {
+    let value = object.get_named(name).map_err(napi_error)?;
+    if value.is_undefined().map_err(napi_error)? {
+        return Ok(None);
+    }
+    string_array(object, name).map(Some)
+}
+
+#[function(js_name = "csrList")]
+fn csr_list(ctx: CallContext) -> Result<JsValue> {
+    let items = audit::run(capability_ids::CSR_LIST, Mode::DryRun, Value::Null, || {
+        let store = Store::open_default()?;
+        let items = csrs::list(&store)?;
+        let count = items.len() as u64;
+        Ok((items, Summary::new(count, "certificate signing requests")))
+    });
+    let items = items.map_err(core_error)?;
+    value_to_js(&ctx, &items)
+}
+
+#[function(js_name = "csrInspect")]
+fn csr_inspect(ctx: CallContext) -> Result<JsValue> {
+    let object = required_object(&ctx, "csrInspect").map_err(core_error)?;
+    let id = required_string(object, "id").map_err(core_error)?;
+    let params = json!({ "id": &id });
+    let detail = audit::run(capability_ids::CSR_INSPECT, Mode::DryRun, params, || {
+        let store = Store::open_default()?;
+        let detail = csrs::inspect(&store, &id)?;
+        Ok((detail, Summary::new(1, format!("CSR {id}"))))
+    });
+    let detail = detail.map_err(core_error)?;
+    value_to_js(&ctx, &detail)
+}
+
+#[function(js_name = "csrDelete")]
+fn csr_delete(ctx: CallContext) -> Result<JsValue> {
+    let object = required_object(&ctx, "csrDelete").map_err(core_error)?;
+    let id = required_string(object, "id").map_err(core_error)?;
+    let params = json!({ "id": &id });
+    let record = audit::run(capability_ids::CSR_DELETE, Mode::Execute, params, || {
+        let store = Store::open_default()?;
+        let record = csrs::delete(&store, &id)?;
+        Ok((record, Summary::new(1, format!("delete CSR {id}"))))
+    });
+    let record = record.map_err(core_error)?;
+    value_to_js(&ctx, &json!({ "ok": true, "deleted": record.id }))
+}
+
+#[function(js_name = "apiKeyList")]
+fn api_key_list(ctx: CallContext) -> Result<JsValue> {
+    let items: Vec<ApiKeySummary> = audit::run(capability_ids::API_KEY_LIST, Mode::DryRun, Value::Null, || {
+        let items = credentials::global_api_keys()?;
+        let count = items.len() as u64;
+        Ok((items, Summary::new(count, "provider API keys")))
+    })
+    .map_err(core_error)?;
+    value_to_js(&ctx, &items)
+}
+
+#[function(js_name = "apiKeySet")]
+fn api_key_set(ctx: CallContext) -> Result<JsValue> {
+    let object = required_object(&ctx, "apiKeySet").map_err(core_error)?;
+    let provider = required_string(object, "provider").map_err(core_error)?;
+    let token = required_string(object, "token").map_err(core_error)?;
+    // The token is deliberately absent from the audit parameters.
+    let params = json!({ "provider": &provider });
+    let summary = audit::run(capability_ids::API_KEY_SET, Mode::Execute, params, || {
+        let summary = credentials::set_global_api_key(&provider, &token)?;
+        Ok((summary, Summary::new(1, format!("set API key for {provider}"))))
+    });
+    let summary = summary.map_err(core_error)?;
+    value_to_js(&ctx, &summary)
+}
+
+#[function(js_name = "apiKeyDelete")]
+fn api_key_delete(ctx: CallContext) -> Result<JsValue> {
+    let object = required_object(&ctx, "apiKeyDelete").map_err(core_error)?;
+    let provider = required_string(object, "provider").map_err(core_error)?;
+    let params = json!({ "provider": &provider });
+    let deleted = audit::run(capability_ids::API_KEY_DELETE, Mode::Execute, params, || {
+        credentials::delete_global_api_key(&provider)?;
+        Ok((provider.clone(), Summary::new(1, format!("delete API key for {provider}"))))
+    });
+    let provider = deleted.map_err(core_error)?;
+    value_to_js(&ctx, &json!({ "ok": true, "provider": provider }))
+}
+
+#[function(js_name = "certificateList")]
+fn certificate_list(ctx: CallContext) -> Result<JsValue> {
+    let project = project_from(object_arg(&ctx)?).map_err(core_error)?;
+    let value = audit::run(capability_ids::CERTIFICATE_LIST, Mode::DryRun, Value::Null, || {
+        let delivery = Delivery::new(&project);
+        let items = delivery.summaries()?;
+        let current = delivery.current()?.map(|generation| generation.id);
+        Ok((json!({ "items": items, "current": current }), Summary::new(items.len() as u64, "certificate generations")))
+    });
+    let value = value.map_err(core_error)?;
+    value_to_js(&ctx, &value)
 }
 
 register_module![
@@ -738,14 +1251,25 @@ register_module![
     pump_events,
     close_gui,
     is_gui_open,
+    serve_harness,
     configure_audit,
     audit_query,
     acme_plan,
-    acme_issue
+    acme_issue,
+    csr_create,
+    csr_list,
+    csr_inspect,
+    csr_delete,
+    api_key_list,
+    api_key_set,
+    api_key_delete,
+    certificate_list
 ];
 
 #[cfg(test)]
 mod tests {
+    use open_ssl_core::ErrorCode;
+
     use super::*;
 
     #[test]
@@ -769,6 +1293,18 @@ mod tests {
         let gui = report.get(capability_ids::GUI).expect("gui row");
         assert!(gui.is_available());
         assert!(report.notes.iter().any(|note| note.contains("dependency_blocked")));
+        for id in [
+            capability_ids::CSR_CREATE,
+            capability_ids::CSR_LIST,
+            capability_ids::CSR_INSPECT,
+            capability_ids::CSR_DELETE,
+            capability_ids::API_KEY_LIST,
+            capability_ids::API_KEY_SET,
+            capability_ids::API_KEY_DELETE,
+            capability_ids::CERTIFICATE_LIST,
+        ] {
+            assert!(report.get(id).unwrap_or_else(|| panic!("missing capability row: {id}")).is_available());
+        }
         for id in [capability_ids::HOST_INSTALL, capability_ids::HOST_UNINSTALL, capability_ids::REMOTE_AGENT] {
             let item = report.get(id).unwrap_or_else(|| panic!("missing capability row: {id}"));
             assert!(!item.is_available());
@@ -782,7 +1318,7 @@ mod tests {
         for id in [
             capability_ids::CERTIFICATE_INSPECT,
             capability_ids::CERTIFICATE_ISSUE,
-            capability_ids::CSR_CREATE,
+            capability_ids::CA_CREATE,
             capability_ids::PRIVATE_KEY_STORE,
             capability_ids::REMOTE_AGENT,
         ] {
@@ -793,9 +1329,77 @@ mod tests {
     }
 
     #[test]
+    fn gui_ipc_routes_csr_and_api_key_requests() {
+        let root = std::env::temp_dir().join(format!("open-ssl-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp project");
+        let mut ipc = HostIpc {
+            project: ProjectRoot::new(&root).expect("project root"),
+            data_dir: Some(root.join("data")),
+            include_project_secrets: false,
+        };
+
+        let created = ipc_call(&mut ipc, r#"{"type":"csr.create","rid":"r1","commonName":"gui.example.com","dnsNames":["gui.example.com"]}"#);
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["rid"], "r1");
+        let id = created["data"]["id"].as_str().expect("id").to_owned();
+
+        let listed = ipc_call(&mut ipc, r#"{"type":"csr.list"}"#);
+        assert_eq!(listed["data"][0]["id"], id.as_str());
+        let inspected = ipc_call(&mut ipc, &format!(r#"{{"type":"csr.inspect","id":"{id}"}}"#));
+        assert!(inspected["data"]["requestPem"].as_str().expect("pem").contains("BEGIN CERTIFICATE REQUEST"));
+        let deleted = ipc_call(&mut ipc, &format!(r#"{{"type":"csr.delete","id":"{id}"}}"#));
+        assert_eq!(deleted["ok"], true);
+
+        let key = ipc_call(&mut ipc, r#"{"type":"apiKey.set","provider":"cloudflare","token":"0123456789abcdef"}"#);
+        assert_eq!(key["data"]["tokenPreview"], "****cdef");
+        let keys = ipc_call(&mut ipc, r#"{"type":"apiKey.list"}"#);
+        assert_eq!(keys["data"][0]["tokenPreview"], "****cdef");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Call one page request with a sink that discards late replies.
+    fn ipc_call(ipc: &mut HostIpc, message: &str) -> Value {
+        let sink = wae::webview::IpcSink::new(|_| Ok(()));
+        reply_data(ipc.on_ipc(message, &sink))
+    }
+
+    fn reply_data(outcome: IpcOutcome) -> Value {
+        if let IpcOutcome::ReplyToPage(text) = outcome {
+            return serde_json::from_str(&text).expect("page reply json");
+        }
+        panic!("expected a page reply");
+    }
+
+    #[test]
     fn invoke_rejects_unknown_and_meta_capabilities_as_usage_errors() {
         assert_eq!(invoke_error("not-a-capability").code(), ErrorCode::InvalidArgument);
         assert_eq!(invoke_error(capability_ids::CAPABILITIES).code(), ErrorCode::InvalidArgument);
         assert!(invoke_error(capability_ids::CAPABILITIES).capability().is_none());
+    }
+
+    #[test]
+    fn core_error_carries_structured_code_and_detail() {
+        let error = core_error(CoreError::new(ErrorKind::InvalidArgument { detail: "bad input".to_owned() }));
+        assert_eq!(error.code_name(), Some("invalid_argument"));
+        assert_eq!(error.message(), "bad input");
+        assert!(!error.message().contains("wae.error:"));
+        let detail = error.detail_value().expect("structured detail");
+        assert!(detail.get("platform").and_then(Value::as_str).is_some());
+        assert!(detail.get("capability").is_some());
+    }
+
+    #[test]
+    fn capability_error_is_a_refusal_without_text_protocol() {
+        let error = core_error(CoreError::new(ErrorKind::NotImplemented {
+            capability: Some("acme-issue".to_owned()),
+            detail: "not yet covered".to_owned(),
+        }));
+        assert!(error.is_refusal());
+        assert_eq!(error.code_name(), Some("not_implemented"));
+        assert_eq!(error.message(), "not yet covered");
+        assert!(!error.message().contains("wae.error:"));
+        let detail = error.detail_value().expect("structured detail");
+        assert_eq!(detail.get("capability").and_then(Value::as_str), Some("acme-issue"));
     }
 }

@@ -123,7 +123,7 @@ mod tests {
 
     use wae::audit::ActorKind;
 
-    use open_ssl_core::CapabilityState;
+    use open_ssl_core::ErrorKind;
 
     use super::*;
 
@@ -156,7 +156,7 @@ mod tests {
     fn capability_refusals_are_rejected_with_a_stable_code() {
         let (auditor, _) = test_auditor();
         let rejected = run_with(&auditor, "session-open", Mode::Execute, Value::Null, || -> CoreResult<((), Summary)> {
-            Err(CoreError::unavailable(CapabilityState::NotImplemented, "session-open", "skeleton"))
+            Err(CoreError::new(ErrorKind::NotImplemented { capability: Some("session-open".to_owned()), detail: "skeleton".to_owned() }))
         });
         assert!(rejected.is_err());
         let entries = auditor.query(&Query::default()).unwrap();
