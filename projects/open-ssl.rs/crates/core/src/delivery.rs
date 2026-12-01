@@ -51,7 +51,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     dns::credentials::ProjectRoot,
-    errors::{Error, ErrorCode, Result},
+    errors::{Error, ErrorKind, Result},
     perf,
     x509::{Certificate, EcCurve, PublicKey, pem_bundle, pem_decode},
 };
@@ -124,6 +124,25 @@ pub struct GenerationPaths {
     pub private_key: PathBuf,
 }
 
+/// 一代证书的公开摘要：主体、签发者、SAN、有效期与受控路径。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertificateSummary {
+    /// 清单里的代元信息。
+    #[serde(flatten)]
+    pub generation: Generation,
+    /// 是否指向 `current`。
+    pub current: bool,
+    /// 证书主体，形如 `CN=example.com`。
+    pub subject: String,
+    /// 签发者名称。
+    pub issuer: String,
+    /// 证书里的 DNS SAN。
+    pub sans: Vec<String>,
+    /// 证书、链与私钥的受控位置。
+    pub paths: GenerationPaths,
+}
+
 /// 已经通过全部校验、但还没有切换成当前代的暂存结果。
 ///
 /// 只能由 [`Delivery::stage`] 产生。没有交给 [`Delivery::commit`] 就离开作用域的暂存目录会被
@@ -183,7 +202,7 @@ impl Delivery {
             write_new_file(&directory.join(KEY_FILE), &bundle.private_key_pem, PRIVATE_MODE)?;
             let manifest = Manifest { schema: GENERATION_SCHEMA.to_owned(), generation: staged.generation.clone() };
             let document = serde_json::to_string(&manifest)
-                .map_err(|error| Error::new(ErrorCode::Internal, format!("generation 清单无法序列化：{error}")))?;
+                .map_err(|error| Error::new(ErrorKind::Internal { detail: format!("generation 清单无法序列化：{error}") }))?;
             write_new_file(&directory.join(MANIFEST_FILE), &document, PUBLIC_MODE)?;
             Ok(staged)
         })
@@ -197,11 +216,11 @@ impl Delivery {
         perf::time("delivery.commit", || -> Result<Generation> {
             let target = self.generations_dir().join(&staged.generation.id);
             if target.exists() {
-                return Err(Error::new(ErrorCode::Internal, format!("generation `{}` 已经存在", staged.generation.id)));
+                return Err(Error::new(ErrorKind::Internal { detail: format!("generation `{}` 已经存在", staged.generation.id) }));
             }
             let Some(directory) = staged.directory.as_ref()
             else {
-                return Err(Error::new(ErrorCode::Internal, "暂存结果已经提交过"));
+                return Err(Error::new(ErrorKind::Internal { detail: "暂存结果已经提交过".to_owned() }));
             };
             fs::rename(directory, &target).map_err(|error| io_error(&target, "提交 generation 目录", error))?;
             staged.directory = None;
@@ -224,18 +243,23 @@ impl Delivery {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(&pointer_file, "读取 current 指针", error)),
         };
-        let pointer: Pointer = serde_json::from_str(&text)
-            .map_err(|_| Error::new(ErrorCode::Protocol, format!("current 指针 `{}` 不是合法 JSON", pointer_file.display())))?;
+        let pointer: Pointer = serde_json::from_str(&text).map_err(|_| {
+            Error::new(ErrorKind::Protocol { detail: format!("current 指针 `{}` 不是合法 JSON", pointer_file.display()) })
+        })?;
         if !valid_id(&pointer.id) {
-            return Err(Error::new(ErrorCode::Protocol, format!("current 指针 `{}` 里的 generation id 非法", pointer_file.display())));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("current 指针 `{}` 里的 generation id 非法", pointer_file.display()),
+            }));
         }
         let directory = self.generations_dir().join(&pointer.id);
         if !directory.is_dir() {
-            return Err(Error::new(ErrorCode::Protocol, format!("current 指针指向的 generation `{}` 不存在", pointer.id)));
+            return Err(Error::new(ErrorKind::Protocol { detail: format!("current 指针指向的 generation `{}` 不存在", pointer.id) }));
         }
         let generation = read_manifest(&directory)?;
         if generation.id != pointer.id {
-            return Err(Error::new(ErrorCode::Protocol, format!("generation `{}` 的清单 id 与 current 指针不一致", pointer.id)));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("generation `{}` 的清单 id 与 current 指针不一致", pointer.id)
+            }));
         }
         let certificate = directory.join(CERT_FILE);
         fs::read(&certificate).map_err(|error| io_error(&certificate, "读取当前代证书", error))?;
@@ -247,12 +271,15 @@ impl Delivery {
     /// 没有当前代或没有更早的一代时返回 [`ErrorCode::InvalidArgument`]。
     pub fn rollback(&self) -> Result<Generation> {
         let generations = self.generations()?;
-        let current = self.current()?.ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "当前没有已提交的 generation，无法回退"))?;
-        let position = generations
-            .iter()
-            .position(|generation| generation.id == current.id)
-            .ok_or_else(|| Error::new(ErrorCode::Protocol, format!("当前 generation `{}` 不在 generations 清单里", current.id)))?;
-        let previous = generations.get(position + 1).ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "没有上一代可以回退"))?;
+        let current = self.current()?.ok_or_else(|| {
+            Error::new(ErrorKind::InvalidArgument { detail: "当前没有已提交的 generation，无法回退".to_owned() })
+        })?;
+        let position = generations.iter().position(|generation| generation.id == current.id).ok_or_else(|| {
+            Error::new(ErrorKind::Protocol { detail: format!("当前 generation `{}` 不在 generations 清单里", current.id) })
+        })?;
+        let previous = generations
+            .get(position + 1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument { detail: "没有上一代可以回退".to_owned() }))?;
         self.switch_current(&previous.id)?;
         Ok(previous.clone())
     }
@@ -277,14 +304,18 @@ impl Delivery {
                 continue;
             }
             if !valid_id(&name) {
-                return Err(Error::new(ErrorCode::Protocol, format!("generation 目录 `{}` 的名字不是合法 id", entry.path().display())));
+                return Err(Error::new(ErrorKind::Protocol {
+                    detail: format!("generation 目录 `{}` 的名字不是合法 id", entry.path().display()),
+                }));
             }
             if !entry.path().is_dir() {
-                return Err(Error::new(ErrorCode::Protocol, format!("generation 条目 `{}` 不是目录", entry.path().display())));
+                return Err(Error::new(ErrorKind::Protocol { detail: format!("generation 条目 `{}` 不是目录", entry.path().display()) }));
             }
             let generation = read_manifest(&entry.path())?;
             if generation.id != name {
-                return Err(Error::new(ErrorCode::Protocol, format!("generation 目录 `{}` 与清单 id 不一致", entry.path().display())));
+                return Err(Error::new(ErrorKind::Protocol {
+                    detail: format!("generation 目录 `{}` 与清单 id 不一致", entry.path().display()),
+                }));
             }
             generations.push(generation);
         }
@@ -302,11 +333,39 @@ impl Delivery {
         GenerationPaths { certificate: directory.join(CERT_FILE), chain: directory.join(CHAIN_FILE), private_key: directory.join(KEY_FILE) }
     }
 
+    /// 全部已提交代的公开摘要，按创建时间降序。
+    ///
+    /// 每份证书都会重新解析；清单存在但证书不可读、不是 PEM 或无法解析时明确失败，
+    /// 不会把半损坏的代当成空清单。
+    pub fn summaries(&self) -> Result<Vec<CertificateSummary>> {
+        let current = self.current()?.map(|generation| generation.id);
+        let mut items = Vec::new();
+        for generation in self.generations()? {
+            let paths = self.paths(&generation.id);
+            let text = fs::read_to_string(&paths.certificate).map_err(|error| io_error(&paths.certificate, "读取证书", error))?;
+            let der = pem_decode("CERTIFICATE", &text).map_err(|_| {
+                Error::new(ErrorKind::Protocol { detail: format!("证书 `{}` 不是 PEM `CERTIFICATE` 块", paths.certificate.display()) })
+            })?;
+            let certificate = Certificate::parse(&der).map_err(|error| {
+                Error::new(ErrorKind::Protocol { detail: format!("证书 `{}` 无法解析：{error}", paths.certificate.display()) })
+            })?;
+            items.push(CertificateSummary {
+                current: current.as_deref() == Some(generation.id.as_str()),
+                subject: certificate.subject.to_string(),
+                issuer: certificate.issuer.to_string(),
+                sans: certificate.extensions.dns_names.clone(),
+                generation,
+                paths,
+            });
+        }
+        Ok(items)
+    }
+
     /// 写指针临时文件，再用同目录 `rename` 覆盖 `current`。
     fn switch_current(&self, id: &str) -> Result<()> {
         let temporary = self.state_dir.join(CURRENT_TEMP_FILE);
         let document = serde_json::to_string(&Pointer { id: id.to_owned() })
-            .map_err(|error| Error::new(ErrorCode::Internal, format!("current 指针无法序列化：{error}")))?;
+            .map_err(|error| Error::new(ErrorKind::Internal { detail: format!("current 指针无法序列化：{error}") }))?;
         let mut file = File::create(&temporary).map_err(|error| io_error(&temporary, "写入 current 指针", error))?;
         file.write_all(document.as_bytes()).map_err(|error| io_error(&temporary, "写入 current 指针", error))?;
         file.sync_all().map_err(|error| io_error(&temporary, "落盘 current 指针", error))?;
@@ -337,9 +396,11 @@ fn read_manifest(directory: &Path) -> Result<Generation> {
     let file = directory.join(MANIFEST_FILE);
     let text = fs::read_to_string(&file).map_err(|error| io_error(&file, "读取 generation 清单", error))?;
     let manifest: Manifest = serde_json::from_str(&text)
-        .map_err(|_| Error::new(ErrorCode::Protocol, format!("generation 清单 `{}` 不是合法 JSON", file.display())))?;
+        .map_err(|_| Error::new(ErrorKind::Protocol { detail: format!("generation 清单 `{}` 不是合法 JSON", file.display()) }))?;
     if manifest.schema != GENERATION_SCHEMA {
-        return Err(Error::new(ErrorCode::Protocol, format!("generation 清单 `{}` 没有声明 `{GENERATION_SCHEMA}` schema", file.display())));
+        return Err(Error::new(ErrorKind::Protocol {
+            detail: format!("generation 清单 `{}` 没有声明 `{GENERATION_SCHEMA}` schema", file.display()),
+        }));
     }
     Ok(manifest.generation)
 }
@@ -347,35 +408,42 @@ fn read_manifest(directory: &Path) -> Result<Generation> {
 /// 全部校验都在写文件之前完成。
 fn validate(bundle: &CertificateBundle) -> Result<Generation> {
     let certificate_der = pem_decode("CERTIFICATE", &bundle.certificate_pem)
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "证书不是可解码的 PEM `CERTIFICATE` 块"))?;
-    let certificate = Certificate::parse(&certificate_der).map_err(|_| Error::new(ErrorCode::InvalidArgument, "证书 DER 无法解析"))?;
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument { detail: "证书不是可解码的 PEM `CERTIFICATE` 块".to_owned() }))?;
+    let certificate = Certificate::parse(&certificate_der)
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument { detail: "证书 DER 无法解析".to_owned() }))?;
     if certificate.extensions.dns_names.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "证书的 subjectAltName 没有任何 DNS 名称"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "证书的 subjectAltName 没有任何 DNS 名称".to_owned() }));
     }
     if pem_bundle("CERTIFICATE", &bundle.chain_pem).is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "证书链没有任何 `CERTIFICATE` 块"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "证书链没有任何 `CERTIFICATE` 块".to_owned() }));
     }
 
     let private_key_der = pem_decode("PRIVATE KEY", &bundle.private_key_pem)
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "私钥不是 PEM `PRIVATE KEY`（PKCS#8）块"))?;
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument { detail: "私钥不是 PEM `PRIVATE KEY`（PKCS#8）块".to_owned() }))?;
     if private_key_der.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "私钥内容为空"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "私钥内容为空".to_owned() }));
     }
     let private_key = PrivateKeyInfo::try_from(private_key_der.as_slice())
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "私钥不是合法的 PKCS#8 `PrivateKeyInfo`"))?;
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument { detail: "私钥不是合法的 PKCS#8 `PrivateKeyInfo`".to_owned() }))?;
     if private_key.algorithm.oid != ObjectIdentifier::new_unwrap(ID_EC_PUBLIC_KEY) {
-        return Err(Error::new(ErrorCode::NotImplemented, "私钥不是 EC 私钥，cert/key 匹配尚未覆盖该算法，因此拒绝交付"));
+        return Err(Error::new(ErrorKind::NotImplemented {
+            capability: None,
+            detail: "私钥不是 EC 私钥，cert/key 匹配尚未覆盖该算法，因此拒绝交付".to_owned(),
+        }));
     }
     let curve = private_key.algorithm.parameters.and_then(|parameters| ObjectIdentifier::from_bytes(parameters.value()).ok());
     if curve != Some(ObjectIdentifier::new_unwrap(ID_PRIME256V1)) {
-        return Err(Error::new(ErrorCode::NotImplemented, "私钥曲线不是 P-256，cert/key 匹配尚未覆盖该曲线，因此拒绝交付"));
+        return Err(Error::new(ErrorKind::NotImplemented {
+            capability: None,
+            detail: "私钥曲线不是 P-256，cert/key 匹配尚未覆盖该曲线，因此拒绝交付".to_owned(),
+        }));
     }
-    let signing =
-        SigningKey::from_pkcs8_der(&private_key_der).map_err(|_| Error::new(ErrorCode::InvalidArgument, "私钥不是可用的 P-256 PKCS#8 密钥"))?;
+    let signing = SigningKey::from_pkcs8_der(&private_key_der)
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument { detail: "私钥不是可用的 P-256 PKCS#8 密钥".to_owned() }))?;
     let point = signing.verifying_key().to_encoded_point(false);
     let derived = PublicKey::Ec { curve: EcCurve::P256, point: point.as_bytes().to_vec() };
     if certificate.public_key.to_der() != derived.to_der() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "证书公钥与私钥不匹配"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "证书公钥与私钥不匹配".to_owned() }));
     }
 
     let certificate_sha256 = hex_sha256(&certificate_der);
@@ -414,7 +482,7 @@ fn remove_generation(directory: &Path) {
 }
 
 fn io_error(path: &Path, action: &str, error: io::Error) -> Error {
-    Error::new(ErrorCode::Io, format!("{action} `{}` 失败：{error}", path.display()))
+    Error::new(ErrorKind::Io { detail: format!("{action} `{}` 失败：{error}", path.display()) })
 }
 
 fn staging_name() -> String {

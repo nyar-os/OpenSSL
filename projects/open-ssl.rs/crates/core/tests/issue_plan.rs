@@ -4,13 +4,16 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Once,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use open_ssl_core::{
-    Error, ErrorCode, Result,
+    ErrorCode, Result,
     dns::credentials::ProjectRoot,
-    state::{AccountState, AuthorizationState, DirectoryKind, IssuePlan, OrderPhase, OrderState, StateStore, plan_issue},
+    state::{AccountState, AuthorizationState, DirectoryKind, IssuePlan, OrderPhase, OrderState, StateStore, plan_issue, plan_issue_scoped},
 };
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -44,7 +47,22 @@ fn plan_for(root: &Path, provider: &str, names: &[&str]) -> Result<IssuePlan> {
     plan(&project, DirectoryKind::Staging, provider, names)
 }
 
+/// Point the user-level YYDB at an empty temporary directory so the plan does
+/// not read the developer's real `~/.open-ssl/open-ssl.yydb`.
+fn isolate_user_store() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let directory = std::env::temp_dir().join(format!("open-ssl-plan-data-{}", std::process::id()));
+        // SAFETY: this test binary owns its environment; the value is set once
+        // before any test reads it.
+        unsafe {
+            std::env::set_var(open_ssl_core::store::DATA_DIR_ENV, directory);
+        }
+    });
+}
+
 fn plan(project: &ProjectRoot, kind: DirectoryKind, provider: &str, names: &[&str]) -> Result<IssuePlan> {
+    isolate_user_store();
     let identifiers: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
     plan_issue(project, kind, provider, &identifiers)
 }
@@ -58,17 +76,30 @@ fn entries(directory: &Path) -> Vec<String> {
     names
 }
 
-fn error_of(root: &Path, names: &[&str]) -> Error {
-    plan_for(root, "cloudflare", names).expect_err("the plan must be rejected")
+#[test]
+fn a_missing_project_secrets_file_falls_back_to_the_user_store() {
+    let root = temp_project("missing");
+    // 项目文件缺失不再是硬失败：默认凭证来源是用户级 YYDB，测试把它隔离成空库。
+    let plan = plan_for(&root, "cloudflare", &["example.test"]).expect("a missing project file falls back");
+    assert!(!plan.secrets_available, "没有项目秘密文件");
+    assert!(!plan.dns_token_available, "隔离的空 YYDB 没有任何 token");
+    assert!(plan.secrets_file.ends_with(".secrets/open-ssl.json"));
+
+    cleanup(&root);
 }
 
 #[test]
-fn a_missing_secrets_file_is_a_hard_failure() {
-    let root = temp_project("missing");
-    let error = error_of(&root, &["example.test"]);
-    assert_eq!(error.code(), ErrorCode::InvalidArgument, "缺文件必须明确失败，不能记成 token 不可用：{error}");
-    assert!(error.message().contains("不存在") || error.message().contains("exist"), "错误要说明缺文件：{error}");
-    assert!(!error.message().contains("apiToken"), "错误不得回显字段名：{error}");
+fn gui_scope_ignores_the_project_secrets_file() {
+    let root = temp_project("gui-scope");
+    write_secrets(&root, &cloudflare_secrets("cf-super-secret-token"));
+    isolate_user_store();
+    let project = ProjectRoot::new(&root).expect("project root");
+
+    // GUI 全局启动：即使项目里有 secret，也只认用户级 YYDB。
+    let plan =
+        plan_issue_scoped(&project, DirectoryKind::Staging, "cloudflare", &["example.test".to_owned()], false).expect("plan for the GUI scope");
+    assert!(!plan.secrets_available, "GUI 不得加载项目秘密文件");
+    assert!(!plan.dns_token_available, "隔离的空 YYDB 没有任何 token");
 
     cleanup(&root);
 }

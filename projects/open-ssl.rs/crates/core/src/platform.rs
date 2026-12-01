@@ -71,6 +71,17 @@ const AVAILABLE_DOMAIN: &[(&str, &str)] = &[
         capability_ids::ACME_ISSUE,
         "Drive the ACME issuance state machine through account, order, DNS challenge, and delivery over the product-owned HTTPS transport.",
     ),
+    (capability_ids::CERTIFICATE_LIST, "List delivered certificate generations with subject, issuer, SANs, validity, and controlled paths."),
+    (
+        capability_ids::CSR_CREATE,
+        "Build and validate a certificate signing request with subject, SAN, key algorithm, key usage, and extended key usage choices, and persist it with its private key.",
+    ),
+    (capability_ids::CSR_LIST, "List persisted certificate signing requests from the user-level YYDB store."),
+    (capability_ids::CSR_INSPECT, "Re-verify one persisted request and display its subject, SANs, and PEM body."),
+    (capability_ids::CSR_DELETE, "Delete one persisted request together with its private key."),
+    (capability_ids::API_KEY_LIST, "List configured DNS provider API keys with masked values only."),
+    (capability_ids::API_KEY_SET, "Create or rotate a persisted DNS provider API key in the user-level YYDB store; reads stay masked."),
+    (capability_ids::API_KEY_DELETE, "Remove a persisted DNS provider API key from the user-level YYDB store."),
 ];
 
 const DOMAIN: &[(&str, &str)] = &[
@@ -79,7 +90,6 @@ const DOMAIN: &[(&str, &str)] = &[
     (capability_ids::CERTIFICATE_RENEW, "Reissue a certificate from the same key or a new key with an idempotent policy."),
     (capability_ids::CERTIFICATE_REVOKE, "Revoke a certificate and publish a CRL with an explicit reason code."),
     (capability_ids::CA_CREATE, "Create and manage a root or intermediate CA with its own key protection."),
-    (capability_ids::CSR_CREATE, "Build and validate a certificate signing request with key usage and extensions."),
     (capability_ids::PRIVATE_KEY_STORE, "Generate, protect, import, and export private keys through CNG or a DPAPI container."),
     (capability_ids::CERTIFICATE_STORE, "Enumerate, import, and export certificates in the local Windows store."),
     (capability_ids::REMOTE_AGENT, "Manage certificates on a remote computer through the first-party agent channel."),
@@ -99,7 +109,7 @@ pub const fn platform() -> PlatformInfo {
     PlatformInfo { os: std::env::consts::OS, arch: std::env::consts::ARCH }
 }
 
-/// Build the capability report. `acme-plan` and `acme-issue` are available among the domain rows.
+/// Build the capability report. The issuance, CSR, API-key, certificate-list, and meta rows are available.
 pub fn capabilities() -> CapabilitiesReport {
     let mut items = Vec::with_capacity(META.len() + AVAILABLE_DOMAIN.len() + DOMAIN.len());
     for (id, detail) in META {
@@ -124,9 +134,10 @@ pub fn capabilities() -> CapabilitiesReport {
         version: env!("CARGO_PKG_VERSION"),
         items,
         notes: vec![
-            "`acme-plan` and `acme-issue` are the available domain capabilities. Every other domain capability stays unavailable.",
+            "`acme-plan`, `acme-issue`, `certificate-list`, the CSR rows, and the API-key rows are the available domain capabilities.",
             "`acme-issue` reaches the CA over the product-owned HTTPS transport built on the TLS 1.3 client and pinned ISRG anchors.",
-            "Capability, version, audit, and GUI meta capabilities are available.",
+            "API keys and the CSR library live in `~/.open-ssl/open-ssl.yydb`; a project `.secrets/open-ssl.json` is only an explicit override, and list results are always masked.",
+            "Capability, version, project-info, audit, and GUI meta capabilities are available.",
             "Remote channels reuse the product-owned TLS stack. No capability may fall back to an external openssl, certutil, certreq, or PowerShell process.",
         ],
     }

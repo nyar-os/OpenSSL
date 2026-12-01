@@ -47,7 +47,7 @@ use crate::{
         challenge_fqdn,
         credentials::{ProjectRoot, ProjectSecrets},
     },
-    errors::{Error, ErrorCode, Result},
+    errors::{Error, ErrorKind, Result},
 };
 
 /// 账户状态所在的子目录。
@@ -308,7 +308,9 @@ impl StateStore {
             return Ok(None);
         };
         if account.kind != kind {
-            return Err(Error::new(ErrorCode::Protocol, format!("账户状态 `{}` 记录的 directory 类型与文件名不一致", file.display())));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("账户状态 `{}` 记录的 directory 类型与文件名不一致", file.display()),
+            }));
         }
         Ok(Some(account))
     }
@@ -317,7 +319,7 @@ impl StateStore {
     ///
     /// 写入前先校验 id 形状与授权记录名，避免把不可恢复的状态落盘。
     pub fn save_order(&self, order: &OrderState) -> Result<()> {
-        validate_order(order, ErrorCode::InvalidArgument)?;
+        validate_order(order, OrderValidation::Input)?;
         let file = self.order_file(&order.id)?;
         self.write_atomic(&file, order)
     }
@@ -333,7 +335,7 @@ impl StateStore {
             return Ok(None);
         };
         validate_file_identity(&order, &file)?;
-        validate_order(&order, ErrorCode::Protocol)?;
+        validate_order(&order, OrderValidation::Persisted)?;
         Ok(Some(order))
     }
 
@@ -356,12 +358,15 @@ impl StateStore {
                 continue;
             }
             if !name.ends_with(JSON_SUFFIX) {
-                return Err(Error::new(ErrorCode::Protocol, format!("订单状态目录 `{}` 含有非状态文件", entry.path().display())));
+                return Err(Error::new(ErrorKind::Protocol {
+                    detail: format!("订单状态目录 `{}` 含有非状态文件", entry.path().display())
+                }));
             }
-            let order = read_state::<OrderState>(&entry.path(), "订单状态")?
-                .ok_or_else(|| Error::new(ErrorCode::Protocol, format!("订单状态 `{}` 在读取过程中消失", entry.path().display())))?;
+            let order = read_state::<OrderState>(&entry.path(), "订单状态")?.ok_or_else(|| {
+                Error::new(ErrorKind::Protocol { detail: format!("订单状态 `{}` 在读取过程中消失", entry.path().display()) })
+            })?;
             validate_file_identity(&order, &entry.path())?;
-            validate_order(&order, ErrorCode::Protocol)?;
+            validate_order(&order, OrderValidation::Persisted)?;
             orders.push(order);
         }
         orders.sort_by(|left, right| right.updated_unix.cmp(&left.updated_unix).then_with(|| right.id.cmp(&left.id)));
@@ -380,7 +385,7 @@ impl StateStore {
     /// 写入前校验 id 形状，且 `id` 必须以关联的订单 id 为主干，避免动作与订单脱钩。
     pub fn save_action(&self, action: &PendingAction) -> Result<()> {
         if !valid_id(&action.id) {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("动作 id `{}` 不是合法的状态文件名", action.id)));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("动作 id `{}` 不是合法的状态文件名", action.id) }));
         }
         let file = self.actions_dir().join(format!("{}{JSON_SUFFIX}", action.id));
         self.write_atomic(&file, action)
@@ -391,7 +396,7 @@ impl StateStore {
     /// 文件不存在返回 `Ok(None)`；坏 JSON 或文件名与 `id` 不一致按 [`ErrorCode::Protocol`] 报错。
     pub fn action(&self, id: &str) -> Result<Option<PendingAction>> {
         if !valid_id(id) {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("动作 id `{id}` 不是合法的状态文件名")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("动作 id `{id}` 不是合法的状态文件名") }));
         }
         let file = self.actions_dir().join(format!("{id}{JSON_SUFFIX}"));
         let Some(action) = read_state::<PendingAction>(&file, "动作状态")?
@@ -399,7 +404,9 @@ impl StateStore {
             return Ok(None);
         };
         if action.id != id {
-            return Err(Error::new(ErrorCode::Protocol, format!("动作状态 `{}` 里的 id 与文件名不一致", file.display())));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("动作状态 `{}` 里的 id 与文件名不一致", file.display())
+            }));
         }
         Ok(Some(action))
     }
@@ -407,7 +414,7 @@ impl StateStore {
     /// 删除一个已消费的动作。文件不存在视为已删除。
     pub fn delete_action(&self, id: &str) -> Result<()> {
         if !valid_id(id) {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("动作 id `{id}` 不是合法的状态文件名")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("动作 id `{id}` 不是合法的状态文件名") }));
         }
         let file = self.actions_dir().join(format!("{id}{JSON_SUFFIX}"));
         match fs::remove_file(&file) {
@@ -431,7 +438,7 @@ impl StateStore {
 
     fn order_file(&self, id: &str) -> Result<PathBuf> {
         if !valid_id(id) {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("订单 id `{id}` 不是合法的状态文件名")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("订单 id `{id}` 不是合法的状态文件名") }));
         }
         Ok(self.orders_dir().join(format!("{id}{JSON_SUFFIX}")))
     }
@@ -440,10 +447,11 @@ impl StateStore {
     fn write_atomic<T: Serialize>(&self, file: &Path, value: &T) -> Result<()> {
         let Some(directory) = file.parent()
         else {
-            return Err(Error::new(ErrorCode::Internal, format!("状态文件 `{}` 没有父目录", file.display())));
+            return Err(Error::new(ErrorKind::Internal { detail: format!("状态文件 `{}` 没有父目录", file.display()) }));
         };
         fs::create_dir_all(directory).map_err(|error| io_error(directory, "创建状态目录", error))?;
-        let document = serde_json::to_string(value).map_err(|error| Error::new(ErrorCode::Internal, format!("状态记录无法序列化：{error}")))?;
+        let document = serde_json::to_string(value)
+            .map_err(|error| Error::new(ErrorKind::Internal { detail: format!("状态记录无法序列化：{error}") }))?;
 
         let mut temporary_name = OsString::from(file.as_os_str());
         temporary_name.push(TEMP_SUFFIX);
@@ -496,9 +504,24 @@ pub struct IssuePlan {
 /// `identifiers` 会被校验并规范化（去首尾空白、去末尾点、小写），非法或重复的标识按
 /// [`ErrorCode::InvalidArgument`] 拒绝，不会擅自补出不存在的 SAN。
 pub fn plan_issue(project: &ProjectRoot, kind: DirectoryKind, dns_provider: &str, identifiers: &[String]) -> Result<IssuePlan> {
+    plan_issue_scoped(project, kind, dns_provider, identifiers, true)
+}
+
+/// 生成一份纯本地的签发计划，并明确是否接受项目秘密文件覆盖。
+///
+/// CLI 从项目内启动，`include_project_secrets = true`：先读项目 `.secrets/open-ssl.json`，
+/// 再回退到用户级 YYDB。GUI 是全局启动，传 `false`，完全忽略项目 `.secrets`，只认全局
+/// YYDB 里的 token。
+pub fn plan_issue_scoped(
+    project: &ProjectRoot,
+    kind: DirectoryKind,
+    dns_provider: &str,
+    identifiers: &[String],
+    include_project_secrets: bool,
+) -> Result<IssuePlan> {
     let dns_provider = dns_provider.trim();
     if dns_provider.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "签发计划必须指明 DNS provider"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "签发计划必须指明 DNS provider".to_owned() }));
     }
     let (identifiers, required_sans_note) = normalize_identifiers(identifiers)?;
 
@@ -507,12 +530,16 @@ pub fn plan_issue(project: &ProjectRoot, kind: DirectoryKind, dns_provider: &str
     let mut secrets_available = false;
     // manual 由操作者本人放置记录，不需要任何 API 凭证；token 天然可用。
     let mut dns_token_available = manual;
-    if !manual || secrets_file.exists() {
+    if include_project_secrets && secrets_file.exists() {
         let secrets = ProjectSecrets::load(project)?;
         secrets_available = true;
         if secrets.dns_token(dns_provider).is_ok() {
             dns_token_available = true;
         }
+    }
+    // 用户级 YYDB 是默认凭证来源；项目秘密文件只是 CLI 的显式覆盖。
+    if !dns_token_available && !manual && crate::dns::credentials::default_dns_token(dns_provider).is_ok() {
+        dns_token_available = true;
     }
 
     let store = StateStore::new(project);
@@ -542,9 +569,9 @@ fn read_state<T: serde::de::DeserializeOwned>(file: &Path, subject: &str) -> Res
     match serde_json::from_str(&text) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.classify() == serde_json::error::Category::Data => {
-            Err(Error::new(ErrorCode::Protocol, format!("{subject} `{}` 的内容不符合状态合同", file.display())))
+            Err(Error::new(ErrorKind::Protocol { detail: format!("{subject} `{}` 的内容不符合状态合同", file.display()) }))
         }
-        Err(_) => Err(Error::new(ErrorCode::Protocol, format!("{subject} `{}` 不是合法 JSON", file.display()))),
+        Err(_) => Err(Error::new(ErrorKind::Protocol { detail: format!("{subject} `{}` 不是合法 JSON", file.display()) })),
     }
 }
 
@@ -552,22 +579,40 @@ fn read_state<T: serde::de::DeserializeOwned>(file: &Path, subject: &str) -> Res
 fn validate_file_identity(order: &OrderState, file: &Path) -> Result<()> {
     let matches = file.file_stem().and_then(|stem| stem.to_str()) == Some(order.id.as_str());
     if !matches {
-        return Err(Error::new(ErrorCode::Protocol, format!("订单状态 `{}` 里的 id 与文件名不一致", file.display())));
+        return Err(Error::new(ErrorKind::Protocol { detail: format!("订单状态 `{}` 里的 id 与文件名不一致", file.display()) }));
     }
     Ok(())
 }
 
-fn validate_order(order: &OrderState, code: ErrorCode) -> Result<()> {
+/// Where an order record came from, which selects the failure kind for a violation.
+#[derive(Clone, Copy)]
+enum OrderValidation {
+    /// The record was passed in by the caller and is about to be written.
+    Input,
+    /// The record was read back from disk.
+    Persisted,
+}
+
+impl OrderValidation {
+    fn violation(self, detail: String) -> Error {
+        match self {
+            Self::Input => Error::new(ErrorKind::InvalidArgument { detail }),
+            Self::Persisted => Error::new(ErrorKind::Protocol { detail }),
+        }
+    }
+}
+
+fn validate_order(order: &OrderState, validation: OrderValidation) -> Result<()> {
     if !valid_id(&order.id) {
-        return Err(Error::new(code, format!("订单 id `{}` 不是合法的状态文件名", order.id)));
+        return Err(validation.violation(format!("订单 id `{}` 不是合法的状态文件名", order.id)));
     }
     for authorization in &order.authorizations {
         let expected = challenge_fqdn(&authorization.identifier);
         if authorization.record_fqdn != expected {
-            return Err(Error::new(
-                code,
-                format!("订单 `{}` 的授权记录名 `{}` 与 identifier `{}` 不匹配", order.id, authorization.record_fqdn, authorization.identifier),
-            ));
+            return Err(validation.violation(format!(
+                "订单 `{}` 的授权记录名 `{}` 与 identifier `{}` 不匹配",
+                order.id, authorization.record_fqdn, authorization.identifier
+            )));
         }
     }
     Ok(())
@@ -575,13 +620,13 @@ fn validate_order(order: &OrderState, code: ErrorCode) -> Result<()> {
 
 fn normalize_identifiers(identifiers: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     if identifiers.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "签发计划至少要有一个 identifier"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "签发计划至少要有一个 identifier".to_owned() }));
     }
     let mut normalized: Vec<String> = Vec::with_capacity(identifiers.len());
     for raw in identifiers {
         let name = normalize_identifier(raw)?;
         if normalized.contains(&name) {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 在签发计划里重复")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 在签发计划里重复") }));
         }
         normalized.push(name);
     }
@@ -592,34 +637,38 @@ fn normalize_identifiers(identifiers: &[String]) -> Result<(Vec<String>, Vec<Str
 fn normalize_identifier(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidArgument, "identifier 不能为空"));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: "identifier 不能为空".to_owned() }));
     }
     let name = trimmed.trim_end_matches('.').to_ascii_lowercase();
     if name.len() > MAX_IDENTIFIER_LENGTH {
-        return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 超过 {MAX_IDENTIFIER_LENGTH} 字节")));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 超过 {MAX_IDENTIFIER_LENGTH} 字节") }));
     }
     let labels: Vec<&str> = name.split('.').collect();
     if name == "*" || labels.len() < 2 {
-        return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 至少需要一个域名标签")));
+        return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 至少需要一个域名标签") }));
     }
     for (index, label) in labels.iter().enumerate() {
         if label.is_empty() {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 含空标签")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 含空标签") }));
         }
         if *label == "*" {
             if index != 0 {
-                return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 的 `*.` 只能出现在最左标签")));
+                return Err(Error::new(ErrorKind::InvalidArgument {
+                    detail: format!("identifier `{name}` 的 `*.` 只能出现在最左标签")
+                }));
             }
             continue;
         }
         if label.contains('*') {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 的 `*` 只能作为最左标签单独出现")));
+            return Err(Error::new(ErrorKind::InvalidArgument {
+                detail: format!("identifier `{name}` 的 `*` 只能作为最左标签单独出现")
+            }));
         }
         if label.len() > MAX_LABEL_LENGTH || label.starts_with('-') || label.ends_with('-') {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 的标签 `{label}` 不合法")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 的标签 `{label}` 不合法") }));
         }
         if !label.chars().all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_') {
-            return Err(Error::new(ErrorCode::InvalidArgument, format!("identifier `{name}` 的标签 `{label}` 含非法字符")));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: format!("identifier `{name}` 的标签 `{label}` 含非法字符") }));
         }
     }
     Ok(name)
@@ -648,5 +697,5 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn io_error(path: &Path, action: &str, error: io::Error) -> Error {
-    Error::new(ErrorCode::Io, format!("{action} `{}` 失败：{error}", path.display()))
+    Error::new(ErrorKind::Io { detail: format!("{action} `{}` 失败：{error}", path.display()) })
 }

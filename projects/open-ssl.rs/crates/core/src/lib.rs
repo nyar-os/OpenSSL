@@ -10,6 +10,8 @@ pub mod audit;
 pub mod config;
 /// Product-owned PKCS#10 certificate signing requests.
 pub mod csr;
+/// Project-scoped CSR library: create, list, inspect, and delete.
+pub mod csrs;
 /// 证书代交付：generation 清单、单一提交点与回滚。
 pub mod delivery;
 /// DNS-01 record placement, provider adapters, and project-scoped credentials.
@@ -28,9 +30,11 @@ pub mod perf;
 pub mod platform;
 /// 项目私有签发状态与纯本地签发计划。
 pub mod state;
+/// 用户级 YYDB 存储：`~/.open-ssl/open-ssl.yydb`。
+pub mod store;
 /// Product-owned TLS 1.3 client.
 pub mod tls;
 /// Product-owned X.509 parsing, PEM, and chain policy.
 pub mod x509;
 
-pub use errors::{CapabilityState, Error, ErrorCode, Result};
+pub use errors::{CapabilityState, Error, ErrorCode, ErrorKind, Result};

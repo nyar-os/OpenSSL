@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     dns::credentials::ProjectRoot,
-    errors::{Error, ErrorCode, Result},
+    errors::{Error, ErrorKind, Result},
 };
 
 /// 锁文件里记录的持有者信息。
@@ -38,7 +38,7 @@ impl ProjectLock {
         let path = lock_path(project);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|error| Error::new(ErrorCode::Io, format!("无法创建状态目录 `{}`: {error}", parent.display())))?;
+                .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法创建状态目录 `{}`: {error}", parent.display()) }))?;
         }
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
@@ -47,15 +47,16 @@ impl ProjectLock {
                     Some(holder) => format!("项目锁已被 pid {} 于 {} 取得", holder.pid, holder.acquired_unix),
                     None => "项目锁已被占用，但锁文件内容无法解析".to_owned(),
                 };
-                return Err(Error::new(ErrorCode::Denied, detail));
+                return Err(Error::new(ErrorKind::Denied { detail }));
             }
-            Err(error) => return Err(Error::new(ErrorCode::Io, format!("无法创建锁文件 `{}`: {error}", path.display()))),
+            Err(error) => return Err(Error::new(ErrorKind::Io { detail: format!("无法创建锁文件 `{}`: {error}", path.display()) })),
         };
         let acquired_unix = now_unix();
         let payload = format!("pid={}\nacquired_unix={acquired_unix}\n", std::process::id());
         file.write_all(payload.as_bytes())
-            .map_err(|error| Error::new(ErrorCode::Io, format!("无法写入锁文件 `{}`: {error}", path.display())))?;
-        file.sync_all().map_err(|error| Error::new(ErrorCode::Io, format!("无法落盘锁文件 `{}`: {error}", path.display())))?;
+            .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法写入锁文件 `{}`: {error}", path.display()) }))?;
+        file.sync_all()
+            .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法落盘锁文件 `{}`: {error}", path.display()) }))?;
         drop(file);
         Ok(Self { path, released: false })
     }
@@ -83,7 +84,7 @@ impl ProjectLock {
                 self.released = true;
                 Ok(())
             }
-            Err(error) => Err(Error::new(ErrorCode::Io, format!("无法删除锁文件 `{}`: {error}", self.path.display()))),
+            Err(error) => Err(Error::new(ErrorKind::Io { detail: format!("无法删除锁文件 `{}`: {error}", self.path.display()) })),
         }
     }
 }
@@ -102,7 +103,7 @@ pub fn holder(project: &ProjectRoot) -> Result<Option<LockHolder>> {
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::new(ErrorCode::Io, format!("无法读取锁文件 `{}`: {error}", path.display()))),
+        Err(error) => return Err(Error::new(ErrorKind::Io { detail: format!("无法读取锁文件 `{}`: {error}", path.display()) })),
     };
     let mut pid = None;
     let mut acquired_unix = None;

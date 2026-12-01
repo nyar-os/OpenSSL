@@ -56,7 +56,7 @@ impl DnsProvider for FakeDns {
         let before = self.records.len();
         self.records.retain(|existing| existing.handle != record.handle);
         if self.records.len() == before {
-            return Err(open_ssl_core::Error::new(open_ssl_core::ErrorCode::Protocol, "fake dns record not found"));
+            return Err(open_ssl_core::Error::new(open_ssl_core::ErrorKind::Protocol { detail: "fake dns record not found".to_owned() }));
         }
         Ok(())
     }

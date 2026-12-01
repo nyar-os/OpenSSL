@@ -32,7 +32,7 @@ use crate::{
     csr,
     delivery::Delivery,
     dns::{DnsProvider, TxtRecord, credentials::ProjectRoot},
-    errors::{Error, ErrorCode, Result},
+    errors::{Error, ErrorKind, Result},
     keys,
     lock::ProjectLock,
     perf,
@@ -193,7 +193,9 @@ fn bootstrap_order<T: Transport>(
     let account_url = match store.account(options.kind)? {
         Some(account) => {
             if account.key_thumbprint != thumbprint {
-                return Err(Error::new(ErrorCode::Protocol, "本地账户密钥与状态文件记录的 thumbprint 不一致，拒绝使用另一个身份续跑"));
+                return Err(Error::new(ErrorKind::Protocol {
+                    detail: "本地账户密钥与状态文件记录的 thumbprint 不一致，拒绝使用另一个身份续跑".to_owned(),
+                }));
             }
             client.bind_account(account.account_url.clone());
             account.account_url
@@ -362,34 +364,35 @@ fn resume_manual<T: Transport>(
     requested_id: &str,
 ) -> Result<IssueReport> {
     let action = store.action(requested_id)?.ok_or_else(|| {
-        Error::new(ErrorCode::InvalidArgument, format!("动作 `{requested_id}` 不存在或已被消费，请重新运行不带 `--action` 的签发获取指引"))
+        Error::new(ErrorKind::InvalidArgument {
+            detail: format!("动作 `{requested_id}` 不存在或已被消费，请重新运行不带 `--action` 的签发获取指引"),
+        })
     })?;
 
     if action.kind != options.kind {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("动作 `{requested_id}` 属于 `{}` directory，与本次请求不一致", action.kind.as_str()),
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument {
+            detail: format!("动作 `{requested_id}` 属于 `{}` directory，与本次请求不一致", action.kind.as_str()),
+        }));
     }
     let fingerprint = input_fingerprint(options.kind, plan);
     if action.input_fingerprint != fingerprint {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("动作 `{requested_id}` 的输入指纹与当前请求（provider、identifier）不匹配，拒绝跨输入续跑"),
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument {
+            detail: format!("动作 `{requested_id}` 的输入指纹与当前请求（provider、identifier）不匹配，拒绝跨输入续跑"),
+        }));
     }
     if unix_now() > action.expires_unix {
-        return Err(Error::new(ErrorCode::InvalidArgument, format!("动作 `{requested_id}` 已过期，请重新 prepare 获取新的 TXT 指引")));
+        return Err(Error::new(ErrorKind::InvalidArgument {
+            detail: format!("动作 `{requested_id}` 已过期，请重新 prepare 获取新的 TXT 指引"),
+        }));
     }
 
-    let order_state = store
-        .order(&action.order_id)?
-        .ok_or_else(|| Error::new(ErrorCode::Protocol, format!("动作 `{requested_id}` 关联的订单状态 `{}` 已不存在", action.order_id)))?;
+    let order_state = store.order(&action.order_id)?.ok_or_else(|| {
+        Error::new(ErrorKind::Protocol { detail: format!("动作 `{requested_id}` 关联的订单状态 `{}` 已不存在", action.order_id) })
+    })?;
     if order_state.phase != OrderPhase::AwaitingDns {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!("动作 `{requested_id}` 关联的订单当前阶段是 `{}`，不处于等待人工 DNS 的状态", order_state.phase.as_str()),
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument {
+            detail: format!("动作 `{requested_id}` 关联的订单当前阶段是 `{}`，不处于等待人工 DNS 的状态", order_state.phase.as_str()),
+        }));
     }
 
     let id = action.order_id.clone();
@@ -397,17 +400,17 @@ fn resume_manual<T: Transport>(
 
     // 对每条尚未 valid 的授权：重取 challenge 确认记录名一致，回复并轮询。
     for (index, url) in order.authorizations.iter().enumerate() {
-        let state = order_state
-            .authorizations
-            .get(index)
-            .cloned()
-            .ok_or_else(|| Error::new(ErrorCode::Protocol, "订单状态缺少 prepare 阶段应已落盘的授权记录"))?;
+        let state = order_state.authorizations.get(index).cloned().ok_or_else(|| {
+            Error::new(ErrorKind::Protocol { detail: "订单状态缺少 prepare 阶段应已落盘的授权记录".to_owned() })
+        })?;
         if state.status == "valid" {
             continue;
         }
         let challenge = client.dns_challenge(url)?;
         if challenge.record_fqdn() != state.record_fqdn {
-            return Err(Error::new(ErrorCode::Protocol, format!("授权 `{url}` 的记录名与 prepare 时落盘的不一致，拒绝继续")));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("授权 `{url}` 的记录名与 prepare 时落盘的不一致，拒绝继续")
+            }));
         }
         client.respond_challenge(&challenge.challenge.url)?;
         poll_authorization(&mut client, url, options.poll_attempts, options.poll_delay)?;
@@ -448,19 +451,22 @@ fn finalize_and_deliver<T: Transport>(
     order_state.phase = OrderPhase::Submitted;
     store.save_order(order_state)?;
     let order = client.poll_order(&order.url, options.poll_attempts, options.poll_delay)?;
-    let certificate_url =
-        order.certificate.clone().ok_or_else(|| Error::new(ErrorCode::Protocol, "订单已 valid，但响应没有 certificate URL"))?;
+    let certificate_url = order
+        .certificate
+        .clone()
+        .ok_or_else(|| Error::new(ErrorKind::Protocol { detail: "订单已 valid，但响应没有 certificate URL".to_owned() }))?;
 
     let chain_pem = client.certificate(&certificate_url)?;
     let certificates = pem_bundle("CERTIFICATE", &chain_pem);
     if certificates.len() < 2 {
-        return Err(Error::new(ErrorCode::Protocol, "CA 返回的证书链缺少中间证书"));
+        return Err(Error::new(ErrorKind::Protocol { detail: "CA 返回的证书链缺少中间证书".to_owned() }));
     }
-    let leaf = Certificate::parse(&certificates[0]).map_err(|error| Error::new(ErrorCode::Protocol, format!("叶子证书无法解析：{error}")))?;
+    let leaf = Certificate::parse(&certificates[0])
+        .map_err(|error| Error::new(ErrorKind::Protocol { detail: format!("叶子证书无法解析：{error}") }))?;
     for identifier in options.identifiers {
         let bare = identifier.trim_start_matches("*.");
         if !leaf.extensions.dns_names.iter().any(|name| name.eq_ignore_ascii_case(identifier) || name.eq_ignore_ascii_case(bare)) {
-            return Err(Error::new(ErrorCode::Protocol, format!("证书 SAN 不包含 `{identifier}`")));
+            return Err(Error::new(ErrorKind::Protocol { detail: format!("证书 SAN 不包含 `{identifier}`") }));
         }
     }
 
@@ -499,14 +505,14 @@ fn poll_authorization<T: Transport>(client: &mut AcmeClient<T>, url: &str, attem
             AuthorizationStatus::Valid => return Ok(()),
             AuthorizationStatus::Pending => {}
             other => {
-                return Err(Error::new(ErrorCode::Protocol, format!("授权 `{url}` 进入终态 `{}`", other.as_str())));
+                return Err(Error::new(ErrorKind::Protocol { detail: format!("授权 `{url}` 进入终态 `{}`", other.as_str()) }));
             }
         }
         if attempt + 1 < attempts && !delay.is_zero() {
             std::thread::sleep(delay);
         }
     }
-    Err(Error::new(ErrorCode::Network, format!("授权 `{url}` 轮询超时")))
+    Err(Error::new(ErrorKind::Network { detail: format!("授权 `{url}` 轮询超时") }))
 }
 
 fn store_authorization(order: &mut OrderState, index: usize, state: AuthorizationState) {

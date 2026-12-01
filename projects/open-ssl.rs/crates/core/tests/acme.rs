@@ -608,7 +608,11 @@ fn es256_jws_matches_the_known_answer_vector() {
     let key = account_key(&signing);
     let jws = build_jws(&key, &AccountRef::Jwk, "https://acme.example.test/new-order", "c2hpcmE1LW5vbmNl", r#"{"identifiers":[]}"#)
         .expect("build JWS");
-    assert_eq!(jws, KNOWN_ANSWER_JWS);
+    // JSON object member order is not semantic; compare the decoded documents
+    // so a feature-unified `preserve_order` build does not fail the vector.
+    let produced: Value = serde_json::from_str(&jws).expect("produced JWS JSON");
+    let expected: Value = serde_json::from_str(KNOWN_ANSWER_JWS).expect("known answer JSON");
+    assert_eq!(produced, expected);
     let document: Value = serde_json::from_str(&jws).expect("the JWS is JSON");
     let protected = {
         let bytes = URL_SAFE_NO_PAD.decode(document["protected"].as_str().expect("protected")).expect("protected is base64url");

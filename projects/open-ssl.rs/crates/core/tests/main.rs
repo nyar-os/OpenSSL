@@ -1,16 +1,15 @@
 use open_ssl_core::{
-    CapabilityState, Error, ErrorCode,
+    CapabilityState, Error, ErrorCode, ErrorKind,
     audit::{AuditFields, capability_ids},
     platform::{capabilities, platform},
 };
 
-const DOMAIN: [&str; 11] = [
+const DOMAIN: [&str; 10] = [
     capability_ids::CERTIFICATE_INSPECT,
     capability_ids::CERTIFICATE_ISSUE,
     capability_ids::CERTIFICATE_RENEW,
     capability_ids::CERTIFICATE_REVOKE,
     capability_ids::CA_CREATE,
-    capability_ids::CSR_CREATE,
     capability_ids::PRIVATE_KEY_STORE,
     capability_ids::CERTIFICATE_STORE,
     capability_ids::REMOTE_AGENT,
@@ -21,7 +20,18 @@ const DOMAIN: [&str; 11] = [
 const META: [&str; 4] = [capability_ids::CAPABILITIES, capability_ids::VERSION, capability_ids::AUDIT_QUERY, capability_ids::AUDIT_CONFIGURE];
 
 /// Domain rows that are available today.
-const AVAILABLE_DOMAIN: [&str; 2] = [capability_ids::ACME_PLAN, capability_ids::ACME_ISSUE];
+const AVAILABLE_DOMAIN: [&str; 10] = [
+    capability_ids::ACME_PLAN,
+    capability_ids::ACME_ISSUE,
+    capability_ids::CERTIFICATE_LIST,
+    capability_ids::CSR_CREATE,
+    capability_ids::CSR_LIST,
+    capability_ids::CSR_INSPECT,
+    capability_ids::CSR_DELETE,
+    capability_ids::API_KEY_LIST,
+    capability_ids::API_KEY_SET,
+    capability_ids::API_KEY_DELETE,
+];
 
 #[test]
 fn every_domain_capability_is_registered_as_not_implemented() {
@@ -81,6 +91,30 @@ fn plan_and_issuance_are_the_available_domain_rows() {
 }
 
 #[test]
+fn csr_and_api_key_rows_are_available() {
+    let report = capabilities();
+    for id in [
+        capability_ids::CSR_CREATE,
+        capability_ids::CSR_LIST,
+        capability_ids::CSR_INSPECT,
+        capability_ids::CSR_DELETE,
+        capability_ids::API_KEY_LIST,
+        capability_ids::API_KEY_SET,
+        capability_ids::API_KEY_DELETE,
+        capability_ids::CERTIFICATE_LIST,
+    ] {
+        let item = report.get(id).unwrap_or_else(|| panic!("missing capability row: {id}"));
+        assert!(item.is_available(), "{id} must be available");
+        assert!(
+            item.detail.contains("project")
+                || item.detail.contains("persist")
+                || item.detail.contains("masked")
+                || item.detail.contains("delivered")
+        );
+    }
+}
+
+#[test]
 fn capability_ids_are_unique() {
     let report = capabilities();
     let mut seen = Vec::with_capacity(report.items.len());
@@ -107,7 +141,10 @@ fn capability_state_codes_round_trip() {
 
 #[test]
 fn unavailable_errors_expose_the_capability_and_code() {
-    let error = Error::unavailable(CapabilityState::NotImplemented, capability_ids::CERTIFICATE_ISSUE, "skeleton round");
+    let error = Error::new(ErrorKind::NotImplemented {
+        capability: Some((capability_ids::CERTIFICATE_ISSUE).to_owned()),
+        detail: "skeleton round".to_owned(),
+    });
     assert_eq!(error.code(), ErrorCode::NotImplemented);
     assert_eq!(error.capability(), Some(capability_ids::CERTIFICATE_ISSUE));
     assert_eq!(error.message(), "skeleton round");

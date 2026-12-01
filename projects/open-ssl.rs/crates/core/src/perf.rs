@@ -55,12 +55,22 @@ pub fn render_report(snapshot: &HotspotSnapshot) -> String {
     let _ = writeln!(out, "open-ssl runtime profile (uptime {} ms)", snapshot.uptime_ms);
     let _ = writeln!(out, "{:<22}{:>7}{:>10}{:>9}{:>9}{:>9}", "key", "hits", "totalMs", "avgMs", "p95Ms", "maxMs");
     for row in &snapshot.rows {
-        let _ = writeln!(out, "{:<22}{:>7}{:>10.1}{:>9.1}{:>9.1}{:>9.1}", row.key, row.hits, ms(row.total_ns), ms(row.avg_ns), ms(row.p95_ns), ms(row.max_ns));
+        let _ = writeln!(
+            out,
+            "{:<22}{:>7}{:>10.1}{:>9.1}{:>9.1}{:>9.1}",
+            row.key,
+            row.hits,
+            ms(row.total_ns),
+            ms(row.avg_ns),
+            ms(row.p95_ns),
+            ms(row.max_ns)
+        );
     }
     if !snapshot.stalls.is_empty() {
         let _ = writeln!(out, "stalls:");
         for event in &snapshot.stalls {
-            let _ = writeln!(out, "  #{} {} {} — {} ({} ms)", event.seq, event.key, event.cause, event.detail, ms(event.elapsed_ns.unwrap_or(0)));
+            let _ =
+                writeln!(out, "  #{} {} {} — {} ({} ms)", event.seq, event.key, event.cause, event.detail, ms(event.elapsed_ns.unwrap_or(0)));
         }
     }
     if snapshot.dropped_stalls > 0 {

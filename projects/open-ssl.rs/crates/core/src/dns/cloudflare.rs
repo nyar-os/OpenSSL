@@ -14,8 +14,10 @@ use boost_net::http::{Method, Request, Response, Transport, Url};
 use serde_json::{Map, Value};
 
 use super::{DnsProvider, RecordHandle, TxtRecord, credentials::Secret};
-use crate::errors::{Error, ErrorCode, Result};
-use crate::perf;
+use crate::{
+    errors::{Error, ErrorKind, Result},
+    perf,
+};
 
 /// 项目秘密文件 schema 中使用的 provider id。
 pub const PROVIDER_ID: &str = "cloudflare";
@@ -36,7 +38,7 @@ impl Zone {
     pub fn id(id: impl Into<String>) -> Result<Self> {
         let id = id.into();
         if id.trim().is_empty() {
-            return Err(Error::new(ErrorCode::InvalidArgument, "Cloudflare zone id 不能为空"));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: "Cloudflare zone id 不能为空".to_owned() }));
         }
         Ok(Self::Id(id))
     }
@@ -45,7 +47,7 @@ impl Zone {
     pub fn name(name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         if name.trim().is_empty() {
-            return Err(Error::new(ErrorCode::InvalidArgument, "Cloudflare zone 名称不能为空"));
+            return Err(Error::new(ErrorKind::InvalidArgument { detail: "Cloudflare zone 名称不能为空".to_owned() }));
         }
         Ok(Self::Name(name))
     }
@@ -102,7 +104,7 @@ impl<T: Transport> Cloudflare<T> {
     fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         let response = self.send(method, path, query, body)?;
         let document: Value = serde_json::from_slice(&response.body)
-            .map_err(|error| Error::new(ErrorCode::Protocol, format!("DNS API 没有返回 JSON：{error}")))?;
+            .map_err(|error| Error::new(ErrorKind::Protocol { detail: format!("DNS API 没有返回 JSON：{error}") }))?;
         let success = document.get("success").and_then(Value::as_bool).unwrap_or(false);
         if response.status >= 400 || !success {
             return Err(reject(response.status, &document));
@@ -111,8 +113,10 @@ impl<T: Transport> Cloudflare<T> {
     }
 
     fn send(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Response> {
-        let mut url =
-            self.api_base.join(path).map_err(|error| Error::new(ErrorCode::Protocol, format!("DNS API 路径 `{path}` 非法：{error}")))?;
+        let mut url = self
+            .api_base
+            .join(path)
+            .map_err(|error| Error::new(ErrorKind::Protocol { detail: format!("DNS API 路径 `{path}` 非法：{error}") }))?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (name, value) in query {
@@ -141,7 +145,10 @@ impl<T: Transport> DnsProvider for Cloudflare<T> {
         record.insert("name".to_owned(), Value::String(fqdn.to_owned()));
         record.insert("content".to_owned(), Value::String(value.to_owned()));
         let result = self.call(Method::Post, &format!("zones/{zone_id}/dns_records"), &[], Some(&Value::Object(record)))?;
-        let id = result.get("id").and_then(Value::as_str).ok_or_else(|| Error::new(ErrorCode::Protocol, "DNS API 创建的记录没有 `id`"))?;
+        let id = result
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new(ErrorKind::Protocol { detail: "DNS API 创建的记录没有 `id`".to_owned() }))?;
         Ok(TxtRecord { fqdn: fqdn.to_owned(), value: value.to_owned(), handle: RecordHandle::new(id)? })
     }
 
@@ -152,10 +159,13 @@ impl<T: Transport> DnsProvider for Cloudflare<T> {
         let items = match result {
             Value::Null => return Ok(None),
             Value::Array(items) => items,
-            _ => return Err(Error::new(ErrorCode::Protocol, "DNS 记录列表不是数组")),
+            _ => return Err(Error::new(ErrorKind::Protocol { detail: "DNS 记录列表不是数组".to_owned() })),
         };
         for item in items {
-            let id = item.get("id").and_then(Value::as_str).ok_or_else(|| Error::new(ErrorCode::Protocol, "DNS 记录没有 `id`"))?;
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::new(ErrorKind::Protocol { detail: "DNS 记录没有 `id`".to_owned() }))?;
             let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
             let content = item.get("content").and_then(Value::as_str).unwrap_or_default();
             if name.eq_ignore_ascii_case(fqdn) && content == value {
@@ -179,11 +189,10 @@ fn first_id(result: Value, missing: impl Into<String>) -> Result<String> {
         .and_then(|zone| zone.get("id"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| Error::new(ErrorCode::Protocol, missing.into()))
+        .ok_or_else(|| Error::new(ErrorKind::Protocol { detail: missing.into() }))
 }
 
 fn reject(status: u16, document: &Value) -> Error {
-    let code = if status == 403 { ErrorCode::Denied } else { ErrorCode::Protocol };
     let message = document
         .get("errors")
         .and_then(Value::as_array)
@@ -191,5 +200,6 @@ fn reject(status: u16, document: &Value) -> Error {
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("DNS API 拒绝了该请求");
-    Error::new(code, format!("DNS API 以状态 {status} 拒绝了请求：{message}"))
+    let detail = format!("DNS API 以状态 {status} 拒绝了请求：{message}");
+    if status == 403 { Error::new(ErrorKind::Denied { detail }) } else { Error::new(ErrorKind::Protocol { detail }) }
 }

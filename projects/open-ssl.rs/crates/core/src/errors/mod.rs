@@ -88,42 +88,145 @@ impl ErrorCode {
     }
 }
 
+/// The concrete failure behind an [`Error`]; the variant alone fixes the code.
+///
+/// Callers pass only the data that the failure carries, never a code or a
+/// preformatted message. [`ErrorKind::code`] derives the stable code and
+/// [`ErrorKind::message`] derives the human-readable detail.
+#[derive(Debug, Clone)]
+pub enum ErrorKind {
+    /// The current host cannot provide the capability at all.
+    UnsupportedPlatform {
+        /// Stable capability id, when the failure belongs to one.
+        capability: Option<String>,
+        /// What the host cannot provide.
+        detail: String,
+    },
+    /// The capability exists in the product model but is not implemented yet.
+    NotImplemented {
+        /// Stable capability id, when the failure belongs to one.
+        capability: Option<String>,
+        /// What is missing.
+        detail: String,
+    },
+    /// A required dependency or admission gate is missing.
+    DependencyBlocked {
+        /// Missing dependency, such as the WebView runtime.
+        dependency: String,
+        /// Stable capability id, when the failure belongs to one.
+        capability: Option<String>,
+        /// What is missing.
+        detail: String,
+    },
+    /// The caller passed an invalid argument.
+    InvalidArgument {
+        /// Explanation of the rejected argument.
+        detail: String,
+    },
+    /// An I/O operation failed.
+    Io {
+        /// Explanation including the failing path.
+        detail: String,
+    },
+    /// The network transport failed or refused the request.
+    Network {
+        /// Explanation of the transport failure.
+        detail: String,
+    },
+    /// A remote peer or document violated the protocol contract.
+    Protocol {
+        /// Which contract was violated.
+        detail: String,
+    },
+    /// The host, provider, or server denied the operation.
+    Denied {
+        /// What was denied and why.
+        detail: String,
+    },
+    /// An internal invariant failed.
+    Internal {
+        /// Which invariant failed.
+        detail: String,
+    },
+}
+
+impl ErrorKind {
+    /// The stable code implied by this failure kind.
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::UnsupportedPlatform { .. } => ErrorCode::UnsupportedPlatform,
+            Self::NotImplemented { .. } => ErrorCode::NotImplemented,
+            Self::DependencyBlocked { .. } => ErrorCode::DependencyBlocked,
+            Self::InvalidArgument { .. } => ErrorCode::InvalidArgument,
+            Self::Io { .. } => ErrorCode::Io,
+            Self::Network { .. } => ErrorCode::Network,
+            Self::Protocol { .. } => ErrorCode::Protocol,
+            Self::Denied { .. } => ErrorCode::Denied,
+            Self::Internal { .. } => ErrorCode::Internal,
+        }
+    }
+
+    /// The capability id, when the failure belongs to one.
+    pub fn capability(&self) -> Option<&str> {
+        match self {
+            Self::UnsupportedPlatform { capability, .. }
+            | Self::NotImplemented { capability, .. }
+            | Self::DependencyBlocked { capability, .. } => capability.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The human-readable detail. Never contains credentials.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::UnsupportedPlatform { detail, .. }
+            | Self::NotImplemented { detail, .. }
+            | Self::DependencyBlocked { detail, .. }
+            | Self::InvalidArgument { detail }
+            | Self::Io { detail }
+            | Self::Network { detail }
+            | Self::Protocol { detail }
+            | Self::Denied { detail }
+            | Self::Internal { detail } => detail,
+        }
+    }
+}
+
 /// A structured error crossing the native and CLI boundaries.
 #[derive(Debug, Clone)]
 pub struct Error {
-    code: ErrorCode,
-    capability: Option<String>,
-    message: String,
+    kind: ErrorKind,
 }
 
 impl Error {
-    /// Build an error without a capability id.
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, capability: None, message: message.into() }
+    /// Build an error from its failure kind.
+    pub const fn new(kind: ErrorKind) -> Self {
+        Self { kind }
     }
 
-    /// Build an error bound to a stable capability id.
-    pub fn for_capability(code: ErrorCode, capability: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { code, capability: Some(capability.into()), message: message.into() }
+    /// The concrete failure kind.
+    pub const fn kind(&self) -> &ErrorKind {
+        &self.kind
     }
 
-    /// Build a capability-unavailable error from its state.
-    pub fn unavailable(state: CapabilityState, capability: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::for_capability(ErrorCode::from_state(state), capability, message)
-    }
-
-    /// The stable error code.
+    /// The stable error code implied by the failure kind.
     pub const fn code(&self) -> ErrorCode {
-        self.code
+        self.kind.code()
     }
 
     /// The capability id, when the error belongs to one.
     pub fn capability(&self) -> Option<&str> {
-        self.capability.as_deref()
+        self.kind.capability()
     }
 
     /// The human-readable message. Never contains credentials.
     pub fn message(&self) -> &str {
-        &self.message
+        self.kind.message()
+    }
+}
+
+impl From<ErrorKind> for Error {
+    fn from(kind: ErrorKind) -> Self {
+        Self::new(kind)
     }
 }

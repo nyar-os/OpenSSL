@@ -20,6 +20,8 @@ data-binary-asn1 = { workspace = true }
 # `database-harness` models as its `runtime` mechanism, used here for the
 # ACME issuance hot path.
 boost-harness = { workspace = true }
+# YYDB embedded database: user-level CSR library and provider API keys.
+database-execution = { workspace = true }
 # Cryptographic primitives used by the current X.509, CSR, TLS and HTTP code,
 # plus the family DER writer that backs certificate and CSR encoding.
 sha2 = { workspace = true }

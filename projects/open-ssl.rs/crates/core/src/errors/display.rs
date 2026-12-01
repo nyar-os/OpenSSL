@@ -8,9 +8,9 @@ impl StdError for Error {}
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self.capability.as_deref() {
-            Some(capability) => write!(f, "{} ({capability}): {}", self.code.as_str(), self.message),
-            None => write!(f, "{}: {}", self.code.as_str(), self.message),
+        match self.capability() {
+            Some(capability) => write!(f, "{} ({capability}): {}", self.code().as_str(), self.message()),
+            None => write!(f, "{}: {}", self.code().as_str(), self.message()),
         }
     }
 }

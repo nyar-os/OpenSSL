@@ -12,12 +12,16 @@ pub mod capability_ids {
     pub const AUDIT_CONFIGURE: &str = "audit-configure";
     /// Host the WebView GUI.
     pub const GUI: &str = "gui";
+    /// Read the project summary shown by the GUI overview.
+    pub const PROJECT_INFO: &str = "project-info";
 
     /// Plan a certificate issuance from local project state only.
     pub const ACME_PLAN: &str = "acme-plan";
     /// Drive the ACME issuance state machine.
     pub const ACME_ISSUE: &str = "acme-issue";
 
+    /// List delivered certificate generations.
+    pub const CERTIFICATE_LIST: &str = "certificate-list";
     /// Parse and display an X.509 certificate.
     pub const CERTIFICATE_INSPECT: &str = "certificate-inspect";
     /// Issue a certificate from a CA.
@@ -30,6 +34,18 @@ pub mod capability_ids {
     pub const CA_CREATE: &str = "ca-create";
     /// Build and validate a certificate signing request.
     pub const CSR_CREATE: &str = "csr-create";
+    /// List persisted certificate signing requests.
+    pub const CSR_LIST: &str = "csr-list";
+    /// Inspect one persisted certificate signing request.
+    pub const CSR_INSPECT: &str = "csr-inspect";
+    /// Delete one persisted certificate signing request.
+    pub const CSR_DELETE: &str = "csr-delete";
+    /// List DNS provider API keys with masked values.
+    pub const API_KEY_LIST: &str = "api-key-list";
+    /// Create or rotate a DNS provider API key.
+    pub const API_KEY_SET: &str = "api-key-set";
+    /// Remove a DNS provider API key.
+    pub const API_KEY_DELETE: &str = "api-key-delete";
     /// Generate, protect, import, and export private keys.
     pub const PRIVATE_KEY_STORE: &str = "private-key-store";
     /// Enumerate and manage the local certificate store.

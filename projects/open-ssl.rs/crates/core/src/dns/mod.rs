@@ -12,7 +12,7 @@
 pub mod cloudflare;
 pub mod credentials;
 
-use crate::errors::{Error, ErrorCode, Result};
+use crate::errors::{Error, ErrorKind, Result};
 
 /// 每条 dns-01 TXT 记录所在的标签。
 const CHALLENGE_LABEL: &str = "_acme-challenge";
@@ -31,7 +31,7 @@ impl RecordHandle {
     pub fn new(id: impl Into<String>) -> Result<Self> {
         let id = id.into();
         if id.trim().is_empty() {
-            return Err(Error::new(ErrorCode::Protocol, "DNS 记录句柄不能为空"));
+            return Err(Error::new(ErrorKind::Protocol { detail: "DNS 记录句柄不能为空".to_owned() }));
         }
         Ok(Self(id))
     }

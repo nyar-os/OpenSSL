@@ -32,7 +32,7 @@ use p256::{
 use crate::{
     acme::AccountKey,
     dns::credentials::ProjectRoot,
-    errors::{Error, ErrorCode, Result},
+    errors::{Error, ErrorKind, Result},
     state::DirectoryKind,
 };
 
@@ -67,22 +67,21 @@ fn load_or_create(file: &Path) -> Result<SigningKey> {
             write_private(file, &encode_pem(&key)?)?;
             Ok(key)
         }
-        Err(error) => Err(Error::new(ErrorCode::Io, format!("私钥文件 `{}` 无法读取：{error}", file.display()))),
+        Err(error) => Err(Error::new(ErrorKind::Io { detail: format!("私钥文件 `{}` 无法读取：{error}", file.display()) })),
     }
 }
 
 fn parse_pem(file: &Path, text: &str) -> Result<SigningKey> {
-    let body = text
-        .trim()
-        .strip_prefix(PEM_HEADER)
-        .and_then(|rest| rest.strip_suffix(PEM_FOOTER))
-        .map(str::trim)
-        .ok_or_else(|| Error::new(ErrorCode::Protocol, format!("私钥文件 `{}` 不是 PEM `PRIVATE KEY` 块", file.display())))?;
+    let body =
+        text.trim().strip_prefix(PEM_HEADER).and_then(|rest| rest.strip_suffix(PEM_FOOTER)).map(str::trim).ok_or_else(|| {
+            Error::new(ErrorKind::Protocol { detail: format!("私钥文件 `{}` 不是 PEM `PRIVATE KEY` 块", file.display()) })
+        })?;
     let der = STANDARD
         .decode(body.replace(['\r', '\n'], ""))
-        .map_err(|_| Error::new(ErrorCode::Protocol, format!("私钥文件 `{}` 的 base64 无效", file.display())))?;
-    SigningKey::from_pkcs8_der(&der)
-        .map_err(|_| Error::new(ErrorCode::Protocol, format!("私钥文件 `{}` 不是可用的 P-256 PKCS#8 密钥", file.display())))
+        .map_err(|_| Error::new(ErrorKind::Protocol { detail: format!("私钥文件 `{}` 的 base64 无效", file.display()) }))?;
+    SigningKey::from_pkcs8_der(&der).map_err(|_| {
+        Error::new(ErrorKind::Protocol { detail: format!("私钥文件 `{}` 不是可用的 P-256 PKCS#8 密钥", file.display()) })
+    })
 }
 
 /// 把叶子私钥编码成交付要求的 PKCS#8 PEM。
@@ -91,7 +90,8 @@ pub fn private_key_pem(key: &SigningKey) -> Result<String> {
 }
 
 fn encode_pem(key: &SigningKey) -> Result<String> {
-    let document = key.to_pkcs8_der().map_err(|error| Error::new(ErrorCode::Internal, format!("私钥无法编码为 PKCS#8：{error}")))?;
+    let document =
+        key.to_pkcs8_der().map_err(|error| Error::new(ErrorKind::Internal { detail: format!("私钥无法编码为 PKCS#8：{error}") }))?;
     Ok(pem_body(document.as_bytes()))
 }
 
@@ -114,9 +114,10 @@ pub fn pem_body(der: &[u8]) -> String {
 fn write_private(file: &Path, text: &str) -> Result<()> {
     let Some(folder) = file.parent()
     else {
-        return Err(Error::new(ErrorCode::Internal, "私钥路径没有父目录"));
+        return Err(Error::new(ErrorKind::Internal { detail: "私钥路径没有父目录".to_owned() }));
     };
-    fs::create_dir_all(folder).map_err(|error| Error::new(ErrorCode::Io, format!("无法创建私钥目录 `{}`：{error}", folder.display())))?;
+    fs::create_dir_all(folder)
+        .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法创建私钥目录 `{}`：{error}", folder.display()) }))?;
     restrict_folder(folder);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -125,12 +126,13 @@ fn write_private(file: &Path, text: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut handle =
-        options.open(file).map_err(|error| Error::new(ErrorCode::Io, format!("无法创建私钥文件 `{}`：{error}", file.display())))?;
+    let mut handle = options
+        .open(file)
+        .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法创建私钥文件 `{}`：{error}", file.display()) }))?;
     handle
         .write_all(text.as_bytes())
         .and_then(|()| handle.sync_all())
-        .map_err(|error| Error::new(ErrorCode::Io, format!("无法写入私钥文件 `{}`：{error}", file.display())))
+        .map_err(|error| Error::new(ErrorKind::Io { detail: format!("无法写入私钥文件 `{}`：{error}", file.display()) }))
 }
 
 fn restrict_folder(folder: &Path) {
@@ -145,6 +147,8 @@ fn restrict_folder(folder: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use crate::ErrorCode;
+
     use super::*;
 
     fn project(name: &str) -> (ProjectRoot, PathBuf) {

@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, Result, dns::credentials::ProjectRoot, state::DirectoryKind};
+use crate::{Error, ErrorKind, Result, dns::credentials::ProjectRoot, state::DirectoryKind};
 
 /// 本 crate 唯一接受的配置 schema。
 pub const CONFIG_SCHEMA: &str = "open-ssl/config/v0";
@@ -69,11 +69,13 @@ impl IssueConfig {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(Error::new(ErrorCode::Io, format!("项目配置文件 `{}` 无法读取：{error}", file.display())));
+                return Err(Error::new(ErrorKind::Io { detail: format!("项目配置文件 `{}` 无法读取：{error}", file.display()) }));
             }
         };
         let config: Self = serde_json::from_str(&text).map_err(|error| {
-            Error::new(ErrorCode::Protocol, format!("项目配置文件 `{}` 不符合 `{CONFIG_SCHEMA}` 合同：{error}", file.display()))
+            Error::new(ErrorKind::Protocol {
+                detail: format!("项目配置文件 `{}` 不符合 `{CONFIG_SCHEMA}` 合同：{error}", file.display())
+            })
         })?;
         config.validate(&file)?;
         Ok(Some(config))
@@ -81,26 +83,31 @@ impl IssueConfig {
 
     fn validate(&self, file: &Path) -> Result<()> {
         if self.schema != CONFIG_SCHEMA {
-            return Err(Error::new(ErrorCode::Protocol, format!("项目配置文件 `{}` 没有声明 `{CONFIG_SCHEMA}` schema", file.display())));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("项目配置文件 `{}` 没有声明 `{CONFIG_SCHEMA}` schema", file.display()),
+            }));
         }
         if let Some(provider) = &self.dns_provider
             && provider.trim().is_empty()
         {
-            return Err(Error::new(ErrorCode::Protocol, format!("项目配置文件 `{}` 的 `dnsProvider` 为空", file.display())));
+            return Err(Error::new(ErrorKind::Protocol {
+                detail: format!("项目配置文件 `{}` 的 `dnsProvider` 为空", file.display())
+            }));
         }
         if let Some(zone) = &self.zone {
             let id_set = zone.id.as_deref().is_some_and(|value| !value.trim().is_empty());
             let name_set = zone.name.as_deref().is_some_and(|value| !value.trim().is_empty());
             if id_set && name_set {
-                return Err(Error::new(ErrorCode::Protocol, format!("项目配置文件 `{}` 的 `zone` 同时给出了 `id` 与 `name`", file.display())));
+                return Err(Error::new(ErrorKind::Protocol {
+                    detail: format!("项目配置文件 `{}` 的 `zone` 同时给出了 `id` 与 `name`", file.display()),
+                }));
             }
             for field in ["id", "name"] {
                 let raw = if field == "id" { zone.id.as_deref() } else { zone.name.as_deref() };
                 if raw.is_some_and(|value| value.trim().is_empty()) {
-                    return Err(Error::new(
-                        ErrorCode::Protocol,
-                        format!("项目配置文件 `{}` 的 `zone.{field}` 是空字符串；填写实际值或删掉该字段", file.display()),
-                    ));
+                    return Err(Error::new(ErrorKind::Protocol {
+                        detail: format!("项目配置文件 `{}` 的 `zone.{field}` 是空字符串；填写实际值或删掉该字段", file.display()),
+                    }));
                 }
             }
         }
